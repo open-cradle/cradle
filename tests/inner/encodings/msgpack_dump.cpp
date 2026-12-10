@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -56,6 +57,33 @@ TEST_CASE(
         == "ARRAY size 1\n"
            "    [0] ARRAY size 1\n"
            "        [0] POSITIVE_INTEGER 7\n");
+}
+
+TEST_CASE(
+    "dump_msgpack_object map indentation",
+    "[encodings][msgpack_dump]")
+{
+    std::map<std::string, std::uint64_t> values{{"age", 25}};
+    REQUIRE(
+        dump_packed(values)
+        == "MAP size 1\n"
+           "    [0] key: STR size 3 \"age\"\n"
+           "        value: POSITIVE_INTEGER 25\n");
+}
+
+TEST_CASE(
+    "dump_msgpack_object nested map indentation",
+    "[encodings][msgpack_dump]")
+{
+    std::map<std::string, std::map<std::string, std::uint64_t>> values{
+        {"person", {{"age", 25}}}};
+    REQUIRE(
+        dump_packed(values)
+        == "MAP size 1\n"
+           "    [0] key: STR size 6 \"person\"\n"
+           "        value: MAP size 1\n"
+           "        [0] key: STR size 3 \"age\"\n"
+           "            value: POSITIVE_INTEGER 25\n");
 }
 
 TEST_CASE(
