@@ -71,6 +71,7 @@ TEST_CASE(
            "        value: POSITIVE_INTEGER 25\n");
 }
 
+// Test for nested map indentation
 TEST_CASE(
     "dump_msgpack_object nested map indentation",
     "[encodings][msgpack_dump]")
@@ -97,4 +98,41 @@ TEST_CASE(
     std::ostringstream oss;
     dump_msgpack_object(oss, obj);
     REQUIRE(oss.str() == "UNKNOWN type 255\n");
+}
+// Test for negative integer
+TEST_CASE("dump_msgpack_object negative integer", "[encodings][msgpack_dump]")
+{
+    REQUIRE(dump_packed(std::int64_t{-42}) == "NEGATIVE_INTEGER -42\n");
+}
+// Test for float
+TEST_CASE("dump_msgpack_object float", "[encodings][msgpack_dump]")
+{
+    REQUIRE(dump_packed(3.14) == "FLOAT 3.14\n");
+}
+// Test for boolean
+TEST_CASE("dump_msgpack_object boolean", "[encodings][msgpack_dump]")
+{
+    REQUIRE(dump_packed(true) == "BOOLEAN true\n");
+    REQUIRE(dump_packed(false) == "BOOLEAN false\n");
+}
+// Test for nil
+TEST_CASE("dump_msgpack_object nil", "[encodings][msgpack_dump]")
+{
+    REQUIRE(dump_packed(msgpack::type::nil_t{}) == "NIL\n");
+}
+// EXT
+TEST_CASE("dump_msgpack_object ext", "[encodings][msgpack_dump]")
+{
+    const char bytes[] = {'\x01', '\x02'};
+    REQUIRE(
+        dump_packed(msgpack::type::ext(42, bytes, sizeof(bytes)))
+        == "EXT type 42 size 2\n");
+}
+
+TEST_CASE("dump_msgpack_object bin", "[encodings][msgpack_dump]")
+{
+    const char bytes[] = {'\x01', '\x02'};
+    REQUIRE(
+        dump_packed(msgpack::type::raw_ref(bytes, sizeof(bytes)))
+        == "BIN size 2\n");
 }
