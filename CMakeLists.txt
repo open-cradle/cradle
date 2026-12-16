@@ -543,7 +543,7 @@ target_link_libraries(cradle_typing PUBLIC
     Catch2::Catch2
     cppcoro
     spdlog::spdlog
-    yaml-cpp)
+    yaml-cpp::yaml-cpp)
 
 # The thinknode library adds some Thinknode requests
 file(GLOB_RECURSE srcs_thinknode CONFIGURE_DEPENDS

@@ -155,6 +155,8 @@ create_config_map(cli_options const& options)
         config_map[inner_config_keys::SECONDARY_CACHE_FACTORY]
             = options.secondary_cache;
         config_map[local_disk_cache_config_keys::DIRECTORY] = cache_dir;
+        config_map[local_disk_cache_config_keys::SIZE_LIMIT]
+            = 0x4'00'00'00'00U;
     }
     config_map[blob_cache_config_keys::DIRECTORY] = cache_dir;
     config_map[http_cache_config_keys::PORT] = 9090U;
