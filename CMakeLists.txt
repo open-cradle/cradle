@@ -61,6 +61,12 @@ if(CRADLE_LOCAL_DOCKER_TESTING)
     add_compile_options(-DCRADLE_LOCAL_DOCKER_TESTING)
 endif()
 
+# Define the optional AWS pool library. When OFF, no AWS pool code compiles.
+option(
+    CRADLE_ENABLE_AWS_POOL
+    "Build the optional AWS pool library"
+    OFF)
+
 # Define profiling options.
 option(CRADLE_GPROF_PROFILING "Enable CPU profiling using gprof" OFF)
 
@@ -529,7 +535,7 @@ target_link_libraries(cradle_inner PUBLIC
 file(GLOB_RECURSE srcs_plugins_inner CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/cradle/plugins/secondary_cache/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/cradle/plugins/requests_storage/*.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/cradle/plugins/pool/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/cradle/plugins/pool/local/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/cradle/plugins/domain/testing/*.cpp")
 add_library(cradle_plugins_inner SHARED ${srcs_plugins_inner})
 record_public_include_directory(cradle_plugins_inner
@@ -544,6 +550,19 @@ target_link_libraries(cradle_plugins_inner PUBLIC
     cppcoro
     spdlog::spdlog
     SQLite::SQLite3)
+
+# The optional AWS pool library. It depends on the inner library only.
+# The glob is not recursive, thus the library does not compile the sources
+# in the worker/ subdirectory. Part 1 sources do not use the AWS SDK, thus
+# this target does not find or link the AWS SDK.
+if(CRADLE_ENABLE_AWS_POOL)
+    message(STATUS "Enabling the optional AWS pool library")
+    file(GLOB srcs_plugins_aws CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/cradle/plugins/pool/aws/*.cpp")
+    add_library(cradle_plugins_aws SHARED ${srcs_plugins_aws})
+    target_link_libraries(cradle_plugins_aws PUBLIC
+        cradle_inner)
+endif()
 
 # The typing library (a.o.) adds a type system (e.g. dynamics)
 file(GLOB_RECURSE srcs_typing CONFIGURE_DEPENDS

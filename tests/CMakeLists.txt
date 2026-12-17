@@ -275,8 +275,16 @@ add_test(
         --target external_tests)
 
 # Define an object library covering the source files in plugins/.
+# The tests in plugins/pool/aws/ need the optional AWS pool library, thus
+# they compile only when CRADLE_ENABLE_AWS_POOL is ON.
 file(GLOB_RECURSE test_srcs_plugins CONFIGURE_DEPENDS
     "plugins/*.cpp")
+list(FILTER test_srcs_plugins EXCLUDE REGEX "/plugins/pool/aws/")
+if(CRADLE_ENABLE_AWS_POOL)
+    file(GLOB_RECURSE test_srcs_plugins_aws CONFIGURE_DEPENDS
+        "plugins/pool/aws/*.cpp")
+    list(APPEND test_srcs_plugins ${test_srcs_plugins_aws})
+endif()
 add_library(test_lib_plugins OBJECT ${test_srcs_plugins})
 if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     set_source_files_properties(
@@ -287,6 +295,10 @@ endif()
 target_link_libraries(test_lib_plugins PUBLIC
     cradle_external
     cradle_plugins_inner)
+if(CRADLE_ENABLE_AWS_POOL)
+    target_link_libraries(test_lib_plugins PUBLIC
+        cradle_plugins_aws)
+endif()
 
 # Add the plugins test runner.
 add_executable(plugins_test_runner)

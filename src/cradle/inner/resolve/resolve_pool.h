@@ -7,6 +7,7 @@
 #include <cppcoro/task.hpp>
 
 #include <cradle/inner/pool/job_types.h>
+#include <cradle/inner/pool/poll_cadence.h>
 #include <cradle/inner/storage/digest.h>
 
 namespace cradle {
@@ -18,11 +19,20 @@ class mutable_store_intf;
 class pool_intf;
 struct job_record;
 
-// Observe a job's per-job record on the pool's mutable store until it reaches
-// a terminal status, using a bounded-backoff poll. Returns the terminal
+// Observes the per-job record of a job on the mutable store of the pool until
+// the record has a terminal status. The poll uses a bounded backoff. The
+// cadence argument gives the bounds of the backoff. Returns the terminal
 // record. Throws on a genuine backend fault. The context supplies the
-// cancellable coroutine delay used between polls, so the poll never blocks a
-// pool thread.
+// cancellable coroutine delay between two polls, thus the poll does not block
+// a pool thread.
+cppcoro::task<job_record>
+observe_until_terminal(
+    local_context_intf& ctx, pool_intf& pool, job_id id, poll_cadence cadence);
+
+// Observes the per-job record of a job as the overload above does. This
+// overload reads the cadence from the service config of the context
+// resources (read_poll_cadence). When the cadence keys are absent, the
+// default bounds apply. Throws config_error on an invalid cadence value.
 cppcoro::task<job_record>
 observe_until_terminal(local_context_intf& ctx, pool_intf& pool, job_id id);
 
@@ -32,7 +42,9 @@ observe_until_terminal(local_context_intf& ctx, pool_intf& pool, job_id id);
 context_id
 make_pool_job_context(local_context_intf& ctx);
 
-// The job-path branch for one leaf. When the pool's AC already associates the
+// The job-path branch for one leaf. The poll cadence comes from the service
+// config of the context resources (read_poll_cadence), and the function
+// reads it one time. When the pool's AC already associates the
 // request key with a digest, returns the content by that digest without
 // submitting a job (the AC-hit short-circuit). Otherwise builds the job spec
 // (classifying inputs into the pool's CAS), submits it, observes to terminal,

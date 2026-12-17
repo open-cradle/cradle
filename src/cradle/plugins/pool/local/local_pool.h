@@ -29,9 +29,8 @@ struct pool_settings
     std::size_t input_size_boundary;
 
     // Poll cadence bounds for the plugins-layer local_pool (from the
-    // pool/poll_* keys). These configure the plugins local_pool and are not
-    // wired into the inner observe loop; the inner observe loop uses
-    // inner-side default backoff bounds instead.
+    // pool/poll_* keys). The inner observe loop reads the same keys through
+    // read_poll_cadence, and does not use these fields.
     std::chrono::milliseconds poll_interval;
     std::chrono::milliseconds poll_max_interval;
 };
