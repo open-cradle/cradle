@@ -19,8 +19,7 @@ void
 unique_hasher::init()
 {
     ctx_ = EVP_MD_CTX_new();
-    if (ctx_ == nullptr
-        || EVP_DigestInit_ex(ctx_, EVP_sha256(), nullptr) != 1)
+    if (ctx_ == nullptr || EVP_DigestInit_ex(ctx_, EVP_sha256(), nullptr) != 1)
     {
         EVP_MD_CTX_free(ctx_);
         ctx_ = nullptr;
@@ -62,9 +61,7 @@ unique_hasher::operator=(unique_hasher const& other)
 }
 
 unique_hasher::unique_hasher(unique_hasher&& other) noexcept
-    : ctx_{other.ctx_},
-      result_{other.result_},
-      finished_{other.finished_}
+    : ctx_{other.ctx_}, result_{other.result_}, finished_{other.finished_}
 {
     other.ctx_ = nullptr;
 }
