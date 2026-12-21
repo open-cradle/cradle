@@ -21,6 +21,13 @@ constexpr std::uint32_t known_field_count{10};
 
 } // namespace
 
+bool
+is_later_status(
+    versioned_job_record const& held, versioned_job_record const& next)
+{
+    return !is_terminal(held.record.status) && next.version > held.version;
+}
+
 mutable_value
 serialize_versioned_job_record(versioned_job_record const& value)
 {

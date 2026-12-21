@@ -43,6 +43,19 @@ struct versioned_job_record
     std::optional<job_failure_kind> failure_kind;
 };
 
+// Returns true when next can replace held in a status view. This is true
+// only when both conditions are true:
+// - The status of held is not terminal. A terminal status never changes,
+//   also for a record with a higher attempt.
+// - The version of next is higher than the version of held.
+// The function does not examine the attempt or the status transition. A
+// requeue (queued, with the next attempt and a higher version) is thus
+// later. A resynchronization can skip versions, thus a gap in the versions
+// is permitted.
+bool
+is_later_status(
+    versioned_job_record const& held, versioned_job_record const& next);
+
 // Encodes a versioned job record as opaque bytes. The current mechanism is
 // msgpack.
 mutable_value

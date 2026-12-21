@@ -4,7 +4,10 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
+
+#include <cradle/plugins/pool/aws/clock_intf.h>
 
 namespace cradle {
 
@@ -12,9 +15,8 @@ namespace cradle {
 // only when a test calls advance(). Thus, a test can simulate a long run, for
 // example 12 hours, with no real wait.
 //
-// The production code has no clock injection point yet. Thus, only the test
-// fakes read this clock. The injection point into the mirror and the sync
-// component is TENTATIVE.
+// The test fakes read this clock directly. The production code reads it
+// through test_clock_ref, which is a clock_intf.
 //
 // All members are safe to call from more than one thread.
 class test_clock
@@ -70,6 +72,53 @@ class test_clock
     std::condition_variable changed_;
     duration now_{0};
 };
+
+// A clock_intf that gives the time of a test_clock. The time of the
+// test_clock is the time since clock_intf::time_point{}. Thus, a test can
+// give the manual clock to the production code, for example to the local
+// status mirror or to aws_pool_factories::make_clock.
+//
+// This object does not own the test_clock. The test_clock must stay valid
+// for the life of this object.
+class test_clock_ref : public clock_intf
+{
+ public:
+    explicit test_clock_ref(test_clock& clock) : clock_{clock}
+    {
+    }
+
+    time_point
+    now() const override
+    {
+        return time_point{} + clock_.now();
+    }
+
+    bool
+    wait_until(time_point deadline, std::atomic<bool> const& stop) override
+    {
+        // Round up, thus the wait does not end before the deadline.
+        return clock_.wait_until(
+            std::chrono::ceil<test_clock::duration>(deadline - time_point{}),
+            stop);
+    }
+
+    void
+    wake_all() override
+    {
+        clock_.wake_all();
+    }
+
+ private:
+    test_clock& clock_;
+};
+
+// Makes a clock_intf that gives the time of clock. The caller must keep
+// clock valid for the life of the result.
+inline std::unique_ptr<clock_intf>
+make_test_clock_ref(test_clock& clock)
+{
+    return std::make_unique<test_clock_ref>(clock);
+}
 
 } // namespace cradle
 

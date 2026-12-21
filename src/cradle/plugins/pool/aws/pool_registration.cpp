@@ -23,6 +23,7 @@
 #include <cradle/plugins/pool/aws/aws_pool.h>
 #include <cradle/plugins/pool/aws/aws_pool_config_keys.h>
 #include <cradle/plugins/pool/aws/client_identity.h>
+#include <cradle/plugins/pool/aws/clock_intf.h>
 #include <cradle/plugins/pool/aws/local_status_mirror.h>
 
 namespace cradle {
@@ -46,7 +47,8 @@ constexpr std::size_t min_inflight_stale_after_h{13};
 
 // The settings of the status sync component. This form of the pool has no
 // sync component. The dispatcher reads and validates these settings now, so
-// that a configuration that is not valid fails at registration.
+// that a configuration that is not valid fails at registration. The local
+// status mirror uses the staleness window.
 struct sync_values
 {
     std::chrono::seconds staleness_window;
@@ -222,8 +224,8 @@ require_component(std::unique_ptr<T> component, char const* what)
 // The pool that the dispatcher registers. It owns the components of an
 // aws_pool and the aws_pool, and gives each call to the aws_pool. The
 // members are destroyed in the opposite order of their declaration. Thus,
-// the pool is destroyed first, and the dispatch is destroyed before the job
-// store.
+// the pool is destroyed first, the mirror is destroyed before the clock and
+// the job store, and the dispatch is destroyed before the job store.
 class owning_aws_pool : public pool_intf, public pool_job_status_view_intf
 {
  public:
@@ -231,11 +233,15 @@ class owning_aws_pool : public pool_intf, public pool_job_status_view_intf
         std::unique_ptr<client_identity_provider_intf> identity,
         std::unique_ptr<authoritative_job_store_intf> jobs,
         std::unique_ptr<job_dispatch_intf> dispatch,
-        std::unique_ptr<local_status_mirror> mirror)
+        std::unique_ptr<clock_intf> clock,
+        std::chrono::seconds staleness_window,
+        std::string mirror_name)
         : identity_{std::move(identity)},
           jobs_{std::move(jobs)},
           dispatch_{std::move(dispatch)},
-          mirror_{std::move(mirror)}
+          clock_{std::move(clock)},
+          mirror_{std::make_unique<local_status_mirror>(
+              std::move(mirror_name), *jobs_, staleness_window, *clock_)}
     {
     }
 
@@ -310,6 +316,7 @@ class owning_aws_pool : public pool_intf, public pool_job_status_view_intf
     std::unique_ptr<client_identity_provider_intf> identity_;
     std::unique_ptr<authoritative_job_store_intf> jobs_;
     std::unique_ptr<job_dispatch_intf> dispatch_;
+    std::unique_ptr<clock_intf> clock_;
     std::unique_ptr<local_status_mirror> mirror_;
     std::unique_ptr<pool_intf> pool_;
     // The job status view of pool_. pool_ owns the object.
@@ -365,15 +372,18 @@ register_aws_pool_from_config(
     auto dispatch{require_component(
         factories.make_dispatch(make_dispatch_config(values)), "dispatch")};
 
-    // Step 4: the local status mirror.
-    auto mirror{std::make_unique<local_status_mirror>(name + "/mirror")};
+    // Step 4: the clock and the local status mirror. The owning pool makes
+    // the mirror on the owned job store and clock.
+    auto clock{require_component(factories.make_clock(), "clock")};
 
     // Step 5: the pool, which owns the components.
     auto pool{std::make_unique<owning_aws_pool>(
         std::move(values.identity),
         std::move(jobs),
         std::move(dispatch),
-        std::move(mirror))};
+        std::move(clock),
+        values.sync.staleness_window,
+        name + "/mirror")};
     pool->make_pool(name, cas, ac, std::move(values.pool));
     resources.set_pool(std::move(pool), true);
 }
