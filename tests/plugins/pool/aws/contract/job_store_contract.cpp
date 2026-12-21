@@ -1,0 +1,357 @@
+#include "job_store_contract.h"
+
+#include <atomic>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <catch2/catch.hpp>
+#include <cppcoro/sync_wait.hpp>
+#include <fmt/format.h>
+
+#include <cradle/inner/pool/job_record.h>
+#include <cradle/plugins/pool/aws/aws_pool_errors.h>
+#include <cradle/plugins/pool/aws/versioned_job_record.h>
+
+namespace cradle {
+
+namespace {
+
+char const contract_tags[] = "[plugins][pool][aws][contract]";
+
+// A Catch2 test invoker that runs a function object. Catch2 owns the
+// invoker after the registration.
+class function_invoker : public Catch::ITestInvoker
+{
+ public:
+    explicit function_invoker(std::function<void()> body)
+        : body_{std::move(body)}
+    {
+    }
+
+    void
+    invoke() const override
+    {
+        body_();
+    }
+
+ private:
+    std::function<void()> body_;
+};
+
+// Registers body as a Catch2 test case with the given name. Catch2 copies
+// the name and the tags.
+void
+register_case(
+    std::string const& name,
+    std::string const& prefix,
+    std::function<void()> body)
+{
+    std::string const tags{fmt::format("{}[{}]", contract_tags, prefix)};
+    Catch::AutoReg const registration{
+        new function_invoker{std::move(body)},
+        Catch::SourceLineInfo{__FILE__, static_cast<std::size_t>(__LINE__)},
+        Catch::StringRef{},
+        Catch::NameAndTags{
+            Catch::StringRef{name.c_str(), name.size()},
+            Catch::StringRef{tags.c_str(), tags.size()}}};
+}
+
+// Returns a text that is unique in this process and very probably unique
+// across processes. A case on a shared AWS resource must not see the items
+// of an earlier run.
+std::string
+make_unique_text(std::string const& what)
+{
+    static std::atomic<std::size_t> counter{0};
+    static std::string const run_id{[] {
+        std::random_device device;
+        return fmt::format("{:08x}{:08x}", device(), device());
+    }()};
+    return fmt::format("contract-{}-{}-{}", what, run_id, ++counter);
+}
+
+// Makes the first record of a new run: queued, version 1, attempt 1.
+versioned_job_record
+make_initial(job_id const& id, request_key const& key)
+{
+    versioned_job_record initial;
+    initial.record.id = id;
+    initial.record.key = key;
+    initial.record.pool_name = "contract_pool";
+    initial.record.status = job_status::queued;
+    initial.version = 1;
+    initial.attempt = 1;
+    return initial;
+}
+
+// Makes a new run for a new key and a new id. Returns the id.
+job_id
+make_run(authoritative_job_store_intf& store, std::string const& client)
+{
+    job_id const id{make_unique_text("id")};
+    request_key const key{make_unique_text("key")};
+    auto const result{cppcoro::sync_wait(
+        store.create_run(key, make_initial(id, key), client))};
+    REQUIRE(result.outcome == create_run_outcome::created);
+    REQUIRE(result.id == id);
+    return id;
+}
+
+// Case 2: create_run writes the entry, the record (version 1, attempt 1,
+// queued), and the tracker entry together.
+void
+run_case_2(job_store_factory const& make_store)
+{
+    auto store{make_store()};
+    std::string const client{"client_a"};
+    std::string const other_client{"client_b"};
+
+    // The record and the tracker entry of a new run.
+    job_id const id{make_unique_text("id")};
+    request_key const key{make_unique_text("key")};
+    auto const created{cppcoro::sync_wait(
+        store->create_run(key, make_initial(id, key), client))};
+    REQUIRE(created.outcome == create_run_outcome::created);
+    REQUIRE(created.id == id);
+    REQUIRE(created.entry.id == id);
+    REQUIRE(created.entry.state == inflight_entry_state::open);
+
+    auto const record{cppcoro::sync_wait(store->get_record(id))};
+    REQUIRE(record.has_value());
+    REQUIRE(record->record.id == id);
+    REQUIRE(record->record.key == key);
+    REQUIRE(record->record.status == job_status::queued);
+    REQUIRE(record->version == 1);
+    REQUIRE(record->attempt == 1);
+    REQUIRE_FALSE(record->wait_reason.has_value());
+
+    // Only the creating client has a tracker entry. The detach of the last
+    // tracker entry of a live run writes cancelled at version 2.
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(id, other_client, true))
+        == detach_outcome::not_tracked);
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(id, client, true))
+        == detach_outcome::last_run_cancelled);
+    auto const after{cppcoro::sync_wait(store->get_record(id))};
+    REQUIRE(after.has_value());
+    REQUIRE(after->record.status == job_status::cancelled);
+    REQUIRE(after->version == 2);
+
+    // The entry: a later create_run for the same key gives exists with the
+    // first id, and writes no record for its own id.
+    job_id const second_id{make_unique_text("id")};
+    request_key const second_key{make_unique_text("key")};
+    REQUIRE(
+        cppcoro::sync_wait(
+            store->create_run(
+                second_key, make_initial(second_id, second_key), client))
+            .outcome
+        == create_run_outcome::created);
+    job_id const late_id{make_unique_text("id")};
+    auto const exists{cppcoro::sync_wait(store->create_run(
+        second_key, make_initial(late_id, second_key), other_client))};
+    REQUIRE(exists.outcome == create_run_outcome::exists);
+    REQUIRE(exists.id == second_id);
+    REQUIRE(exists.entry.id == second_id);
+    REQUIRE_FALSE(cppcoro::sync_wait(store->get_record(late_id)).has_value());
+}
+
+// Case 7: get_record after a write returns that write. get_records keeps the
+// input order, marks absent records, and handles more than 100 ids.
+void
+run_case_7(job_store_factory const& make_store)
+{
+    auto store{make_store()};
+    std::string const client{"client_a"};
+
+    std::vector<job_id> ids;
+    for (int i = 0; i != 3; ++i)
+    {
+        ids.push_back(make_run(*store, client));
+    }
+    for (auto const& id : ids)
+    {
+        auto const record{cppcoro::sync_wait(store->get_record(id))};
+        REQUIRE(record.has_value());
+        REQUIRE(record->record.id == id);
+        REQUIRE(record->version == 1);
+    }
+
+    // A later write: the cancel of ids[1] at version 2.
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(ids[1], client, true))
+        == detach_outcome::last_run_cancelled);
+    auto const written{cppcoro::sync_wait(store->get_record(ids[1]))};
+    REQUIRE(written.has_value());
+    REQUIRE(written->version == 2);
+    REQUIRE(written->record.status == job_status::cancelled);
+
+    job_id const absent{make_unique_text("absent")};
+    REQUIRE_FALSE(cppcoro::sync_wait(store->get_record(absent)).has_value());
+
+    // A small batch keeps the input order and marks the absent record.
+    std::vector<job_id> const small{ids[2], absent, ids[0], ids[1]};
+    auto const small_items{cppcoro::sync_wait(store->get_records(small))};
+    REQUIRE(small_items.size() == small.size());
+    for (std::size_t i = 0; i != small.size(); ++i)
+    {
+        REQUIRE(small_items[i].id == small[i]);
+    }
+    REQUIRE(small_items[0].record.has_value());
+    REQUIRE_FALSE(small_items[1].record.has_value());
+    REQUIRE(small_items[2].record.has_value());
+    REQUIRE(small_items[3].record.has_value());
+    REQUIRE(small_items[3].record->version == 2);
+
+    // A batch of more than 100 ids. The present records are at the start,
+    // in the middle, and at the end.
+    std::size_t const batch_size{150};
+    std::vector<job_id> large;
+    for (std::size_t i = 0; i != batch_size; ++i)
+    {
+        large.push_back(make_unique_text("absent"));
+    }
+    large[0] = ids[0];
+    large[batch_size / 2] = ids[1];
+    large[batch_size - 1] = ids[2];
+    auto const large_items{cppcoro::sync_wait(store->get_records(large))};
+    REQUIRE(large_items.size() == batch_size);
+    for (std::size_t i = 0; i != batch_size; ++i)
+    {
+        INFO("index " << i);
+        REQUIRE(large_items[i].id == large[i]);
+        bool const present{
+            i == 0 || i == batch_size / 2 || i == batch_size - 1};
+        REQUIRE(large_items[i].record.has_value() == present);
+    }
+}
+
+// Requires that call throws the error of fault.
+template<typename Call>
+void
+require_fault_error(contract_store_fault fault, Call&& call)
+{
+    if (fault == contract_store_fault::credentials_expired)
+    {
+        REQUIRE_THROWS_AS(call(), aws_credentials_expired_error);
+    }
+    else
+    {
+        REQUIRE_THROWS_AS(call(), aws_transport_error);
+    }
+}
+
+// Case 8: each method maps an expired credential and a transport fault to
+// aws_credentials_expired_error and aws_transport_error.
+void
+run_case_8(
+    job_store_factory const& make_store,
+    job_store_fault_injector const& inject_fault)
+{
+    for (auto const fault :
+         {contract_store_fault::transport,
+          contract_store_fault::credentials_expired})
+    {
+        INFO(
+            "fault "
+            << (fault == contract_store_fault::transport
+                    ? "transport"
+                    : "credentials_expired"));
+        auto store{make_store()};
+        std::string const client{"client_a"};
+        job_id const id{make_run(*store, client)};
+        auto const held{cppcoro::sync_wait(store->get_record(id))};
+        REQUIRE(held.has_value());
+        request_key const key{held->record.key};
+
+        inject_fault(*store, fault);
+        require_fault_error(fault, [&] {
+            job_id const new_id{make_unique_text("id")};
+            request_key const new_key{make_unique_text("key")};
+            return cppcoro::sync_wait(store->create_run(
+                new_key, make_initial(new_id, new_key), client));
+        });
+        require_fault_error(fault, [&] {
+            job_id const new_id{make_unique_text("id")};
+            return cppcoro::sync_wait(store->replace_stale_run(
+                key, id, make_initial(new_id, key), client));
+        });
+        require_fault_error(fault, [&] {
+            cppcoro::sync_wait(store->register_tracker(id, "client_b"));
+            return 0;
+        });
+        require_fault_error(fault, [&] {
+            cppcoro::sync_wait(store->unregister_tracker(id, client));
+            return 0;
+        });
+        require_fault_error(fault, [&] {
+            return cppcoro::sync_wait(store->detach_tracker(id, client, true));
+        });
+        require_fault_error(
+            fault, [&] { return cppcoro::sync_wait(store->get_record(id)); });
+        require_fault_error(fault, [&] {
+            return cppcoro::sync_wait(
+                store->get_records(std::vector<job_id>{id}));
+        });
+
+        // After the fault, the store works, and the failed calls changed
+        // nothing.
+        inject_fault(*store, std::nullopt);
+        auto const after{cppcoro::sync_wait(store->get_record(id))};
+        REQUIRE(after.has_value());
+        REQUIRE(after->version == held->version);
+        REQUIRE(after->record.status == held->record.status);
+    }
+}
+
+std::string
+make_case_name(std::string const& prefix, std::string const& what)
+{
+    return fmt::format("job store contract ({}): {}", prefix, what);
+}
+
+} // namespace
+
+void
+register_job_store_contract_cases(
+    std::string const& prefix, job_store_factory make_store)
+{
+    register_case(
+        make_case_name(
+            prefix,
+            "case 2: create_run writes the entry, the record, and the "
+            "tracker entry"),
+        prefix,
+        [make_store] { run_case_2(make_store); });
+    register_case(
+        make_case_name(
+            prefix,
+            "case 7: reads return the last write and keep the input order"),
+        prefix,
+        [make_store] { run_case_7(make_store); });
+}
+
+void
+register_job_store_contract_cases(
+    std::string const& prefix,
+    job_store_factory make_store,
+    job_store_fault_injector inject_fault)
+{
+    register_job_store_contract_cases(prefix, make_store);
+    register_case(
+        make_case_name(
+            prefix,
+            "case 8: each method maps a credential expiry and a transport "
+            "fault"),
+        prefix,
+        [make_store, inject_fault] { run_case_8(make_store, inject_fault); });
+}
+
+} // namespace cradle

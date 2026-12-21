@@ -1,0 +1,136 @@
+#include "fake_aws_pool_env.h"
+
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+#include "../../../support/inner_service.h"
+#include <cradle/inner/pool/pool_config_keys.h>
+#include <cradle/inner/pool/pool_intf.h>
+#include <cradle/inner/pool/pool_job_status_view.h>
+#include <cradle/inner/storage/ac_intf.h>
+#include <cradle/inner/storage/cas_intf.h>
+#include <cradle/inner/storage/memory_ac.h>
+#include <cradle/inner/storage/memory_cas.h>
+#include <cradle/inner/storage/mutable_store_intf.h>
+#include <cradle/plugins/pool/aws/aws_pool_config_keys.h>
+#include <cradle/plugins/pool/aws/local_status_mirror.h>
+#include <cradle/plugins/pool/aws/pool_registration.h>
+
+#include "fake_dispatch.h"
+#include "fake_job_store.h"
+
+namespace cradle {
+
+service_config_map
+make_fake_aws_pool_config(fake_aws_pool_options const& options)
+{
+    service_config_map config{make_inner_tests_config().get_config_map()};
+    config[pool_config_keys::FACTORY] = aws_pool_config_values::AWS_POOL;
+    config[pool_config_keys::NAME] = options.pool_name;
+    config[pool_config_keys::INPUT_SIZE_BOUNDARY]
+        = options.input_size_boundary;
+    config[aws_pool_config_keys::REGION] = std::string{"eu-west-1"};
+    config[aws_pool_config_keys::CAS_RESOURCE] = std::string{"fake-cas"};
+    config[aws_pool_config_keys::AC_RESOURCE] = std::string{"fake-ac"};
+    config[aws_pool_config_keys::MUTABLE_RESOURCE] = std::string{"fake-jobs"};
+    config[aws_pool_config_keys::DISPATCH_RESOURCE]
+        = std::string{"fake-dispatch"};
+    config[aws_pool_config_keys::STATUS_QUEUE_PREFIX]
+        = std::string{"fake-status-"};
+    config[aws_pool_config_keys::CLIENT_ID] = options.client_id;
+    return config;
+}
+
+aws_pool_factories
+make_fake_aws_pool_factories(
+    inner_resources& resources,
+    test_clock& clock,
+    std::chrono::milliseconds start_delay,
+    cas_intf** cas,
+    ac_intf** ac,
+    fake_job_store** jobs,
+    fake_dispatch** dispatch)
+{
+    aws_pool_factories factories;
+    factories.make_cas = [cas](remote_storage_config config) {
+        auto store{make_memory_cas(config.store_name)};
+        *cas = store.get();
+        return store;
+    };
+    factories.make_ac = [ac](remote_storage_config config) {
+        auto store{make_memory_ac(config.store_name)};
+        *ac = store.get();
+        return store;
+    };
+    factories.make_job_store
+        = [jobs](remote_storage_config config, aws_job_store_settings) {
+              auto store{std::make_unique<fake_job_store>(config.store_name)};
+              *jobs = store.get();
+              return std::unique_ptr<authoritative_job_store_intf>{
+                  std::move(store)};
+          };
+    factories.make_dispatch
+        = [&resources, &clock, start_delay, cas, ac, jobs, dispatch](
+              dispatch_config config) {
+              if (*cas == nullptr || *ac == nullptr || *jobs == nullptr)
+              {
+                  throw std::logic_error{
+                      "the dispatch factory ran before the other factories"};
+              }
+              auto fake{std::make_unique<fake_dispatch>(
+                  resources,
+                  **cas,
+                  **ac,
+                  **jobs,
+                  clock,
+                  start_delay,
+                  config.dispatch_name)};
+              *dispatch = fake.get();
+              return std::unique_ptr<job_dispatch_intf>{std::move(fake)};
+          };
+    return factories;
+}
+
+fake_aws_pool_env::fake_aws_pool_env(fake_aws_pool_options options)
+    : options_{std::move(options)},
+      resources_{std::make_unique<inner_resources>(
+          service_config{make_fake_aws_pool_config(options_)})}
+{
+    register_aws_pool_from_config(
+        *resources_,
+        make_fake_aws_pool_factories(
+            *resources_,
+            clock_,
+            options_.start_delay,
+            &cas_,
+            &ac_,
+            &jobs_,
+            &dispatch_));
+    mirror_ = &dynamic_cast<local_status_mirror&>(
+        resources_->pool(options_.pool_name).mutable_store());
+    jobs_->set_mirror(mirror_);
+}
+
+fake_aws_pool_env::~fake_aws_pool_env()
+{
+    if (dispatch_ != nullptr)
+    {
+        dispatch_->stop();
+    }
+}
+
+pool_intf&
+fake_aws_pool_env::pool()
+{
+    return resources_->pool(options_.pool_name);
+}
+
+pool_job_status_view_intf const&
+fake_aws_pool_env::status_view()
+{
+    return dynamic_cast<pool_job_status_view_intf const&>(pool());
+}
+
+} // namespace cradle

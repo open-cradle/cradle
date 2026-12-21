@@ -15,6 +15,12 @@ jobs:
     strategy:
       matrix:
         config: [Debug, Release]
+        aws_pool: ['OFF']
+        include:
+          # Builds the optional AWS pool library and its tests on fakes.
+          # This variant needs no AWS SDK and no cloud account.
+          - config: Debug
+            aws_pool: 'ON'
 
     steps:
     - name: Install
@@ -43,6 +49,7 @@ jobs:
         ${CXX} --version
         scripts/set-up-python.sh --python=python3
         cmake -Bbuild -DCMAKE_BUILD_TYPE=${{matrix.config}} \
+          -DCRADLE_ENABLE_AWS_POOL=${{matrix.aws_pool}} \
           -D"CMAKE_TOOLCHAIN_FILE=$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
           .
 
