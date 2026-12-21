@@ -85,4 +85,22 @@ make_configured_client_identity_provider(service_config const& config)
         std::move(client_id));
 }
 
+std::string
+make_status_channel_name(
+    std::string const& prefix, std::string const& client_id)
+{
+    auto name{prefix + client_id};
+    if (name.size() > status_channel_name_limit)
+    {
+        throw config_error{fmt::format(
+            "the status channel name from config \"{}\" and config \"{}\" "
+            "has {} characters; the maximum is {}",
+            aws_pool_config_keys::STATUS_QUEUE_PREFIX,
+            aws_pool_config_keys::CLIENT_ID,
+            name.size(),
+            status_channel_name_limit)};
+    }
+    return name;
+}
+
 } // namespace cradle

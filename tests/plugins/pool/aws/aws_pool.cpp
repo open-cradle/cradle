@@ -243,12 +243,14 @@ TEST_CASE("aws_pool status view: find_job_status gives the seeded record", tag)
     REQUIRE(plain.status == job_status::queued);
 
     // A record that the AWS side writes reaches the view through the
-    // mirror: a requeue at version 2 and attempt 2.
+    // channel, the sync component, and the mirror: a requeue at version 2
+    // and attempt 2.
     auto requeue{env.jobs().peek_record(id).value()};
     requeue.version = 2;
     requeue.attempt = 2;
     requeue.wait_reason = "retry";
     REQUIRE(cppcoro::sync_wait(env.jobs().write_status(requeue)));
+    REQUIRE(env.wait_for_status_sync());
     auto const requeued{env.status_view().find_job_status(job.key)};
     REQUIRE(requeued.has_value());
     REQUIRE(requeued->status == job_status::queued);
@@ -286,6 +288,9 @@ TEST_CASE("aws_pool polls read only the mirror during a queued wait", tag)
     mover.get();
 
     REQUIRE(record.status == job_status::succeeded);
+    // The polls read only the mirror. The clock moved 30 minutes, which is
+    // more than the reconciliation interval of 15 minutes. Thus, the sync
+    // component can do one sweep, with one get_records call.
     REQUIRE(env.jobs().get_record_calls() == 0);
-    REQUIRE(env.jobs().get_records_calls() == 0);
+    REQUIRE(env.jobs().get_records_calls() <= 1);
 }

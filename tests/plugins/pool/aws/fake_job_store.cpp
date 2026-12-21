@@ -1,8 +1,10 @@
 #include "fake_job_store.h"
 
 #include <chrono>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -12,7 +14,8 @@
 
 #include <cradle/inner/pool/job_record.h>
 #include <cradle/plugins/pool/aws/aws_pool_errors.h>
-#include <cradle/plugins/pool/aws/local_status_mirror.h>
+
+#include "fake_status_channel.h"
 
 namespace cradle {
 
@@ -47,18 +50,19 @@ fake_job_store::throw_if_fault() const
         fmt::format("{}: injected transport fault", name_)};
 }
 
-cppcoro::task<void>
-fake_job_store::push_to_mirror(versioned_job_record record)
+void
+fake_job_store::fan_out_locked(versioned_job_record const& record)
 {
-    local_status_mirror* mirror{nullptr};
+    if (!hub_)
     {
-        std::scoped_lock lock{mutex_};
-        mirror = mirror_;
+        return;
     }
-    if (mirror != nullptr)
+    auto const it{trackers_.find(record.record.id)};
+    if (it == trackers_.end())
     {
-        co_await mirror->apply(std::move(record));
+        return;
     }
+    hub_->fan_out(record, it->second);
 }
 
 void
@@ -97,8 +101,8 @@ fake_job_store::create_run(
         result.outcome = create_run_outcome::created;
         result.id = initial.record.id;
         result.entry = entries_.at(key);
+        fan_out_locked(initial);
     }
-    co_await push_to_mirror(std::move(initial));
     co_return result;
 }
 
@@ -118,8 +122,8 @@ fake_job_store::replace_stale_run(
             co_return false;
         }
         insert_run_locked(key, initial, client);
+        fan_out_locked(initial);
     }
-    co_await push_to_mirror(std::move(initial));
     co_return true;
 }
 
@@ -151,8 +155,6 @@ fake_job_store::detach_tracker(
     job_id id, std::string client, bool cancel_if_last)
 {
     throw_if_fault();
-    std::optional<versioned_job_record> cancelled;
-    detach_outcome outcome{detach_outcome::not_tracked};
     {
         std::scoped_lock lock{mutex_};
         auto const it{trackers_.find(id)};
@@ -181,11 +183,14 @@ fake_job_store::detach_tracker(
         held.record.status = job_status::cancelled;
         held.version += 1;
         held.wait_reason.reset();
-        cancelled = held;
-        outcome = detach_outcome::last_run_cancelled;
+        // The cancel and the removal of the tracker entry are one step.
+        // The client that detached gets the cancel too.
+        if (hub_)
+        {
+            hub_->fan_out(held, std::set<std::string>{client});
+        }
     }
-    co_await push_to_mirror(std::move(*cancelled));
-    co_return outcome;
+    co_return detach_outcome::last_run_cancelled;
 }
 
 cppcoro::task<std::optional<versioned_job_record>>
@@ -219,10 +224,17 @@ fake_job_store::get_records(std::vector<job_id> ids)
 }
 
 void
-fake_job_store::set_mirror(local_status_mirror* mirror)
+fake_job_store::set_hub(std::shared_ptr<fake_channel_hub> hub)
 {
     std::scoped_lock lock{mutex_};
-    mirror_ = mirror;
+    hub_ = std::move(hub);
+}
+
+std::shared_ptr<fake_channel_hub>
+fake_job_store::hub() const
+{
+    std::scoped_lock lock{mutex_};
+    return hub_;
 }
 
 void
@@ -249,8 +261,8 @@ fake_job_store::write_status(versioned_job_record next)
             co_return false;
         }
         it->second = next;
+        fan_out_locked(next);
     }
-    co_await push_to_mirror(std::move(next));
     co_return true;
 }
 

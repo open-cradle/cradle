@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -21,7 +22,7 @@
 
 namespace cradle {
 
-class local_status_mirror;
+class fake_channel_hub;
 
 // A fault that a test can inject into a job store.
 enum class job_store_fault : std::uint8_t
@@ -41,8 +42,10 @@ enum class job_store_fault : std::uint8_t
 //   the held record is not terminal and the new version is the held
 //   version plus 1.
 // - A terminal status does not change.
-// The store pushes each record that it writes into the mirror, when the
-// test gives a mirror. A real deployment uses the push channel for this.
+// When the test gives a hub, the store sends each record that it writes to
+// the fake status channel of each tracker of the job, through
+// fake_channel_hub::fan_out. This is the fan-out of the AWS side. The store
+// never writes into a local status mirror.
 //
 // All members are safe to call from more than one thread.
 class fake_job_store : public authoritative_job_store_intf
@@ -85,10 +88,14 @@ class fake_job_store : public authoritative_job_store_intf
     cppcoro::task<std::vector<snapshot_item>>
     get_records(std::vector<job_id> ids) override;
 
-    // Test control: gives the mirror into which the store pushes each
-    // write. A null value stops the push.
+    // Test control: gives the hub to which the store sends each write. A
+    // null value stops the fan-out.
     void
-    set_mirror(local_status_mirror* mirror);
+    set_hub(std::shared_ptr<fake_channel_hub> hub);
+
+    // Test control: returns the hub of the store, or null.
+    std::shared_ptr<fake_channel_hub>
+    hub() const;
 
     // Test control: when fault has a value, each port method throws the
     // matching error until the next call with an empty value. A call that
@@ -98,8 +105,8 @@ class fake_job_store : public authoritative_job_store_intf
 
     // Test control: writes next as the AWS side does, with the conditional
     // write rule of this store. Returns true when the store accepted the
-    // write. Then pushes next into the mirror. A fault does not apply to
-    // this member.
+    // write. Then sends next to the channel of each tracker. A fault does
+    // not apply to this member.
     cppcoro::task<bool>
     write_status(versioned_job_record next);
 
@@ -139,9 +146,11 @@ class fake_job_store : public authoritative_job_store_intf
     void
     throw_if_fault() const;
 
-    // Pushes record into the mirror, if there is a mirror.
-    cppcoro::task<void>
-    push_to_mirror(versioned_job_record record);
+    // Sends record to the channel of each tracker of the job, if there is
+    // a hub. The caller must hold mutex_. Thus, the channels get the
+    // writes of one job in the order of the writes.
+    void
+    fan_out_locked(versioned_job_record const& record);
 
     // Makes the entry, the record, and the tracker entry. The caller must
     // hold mutex_.
@@ -158,7 +167,7 @@ class fake_job_store : public authoritative_job_store_intf
     std::map<request_key, inflight_entry> entries_;
     std::map<job_id, versioned_job_record> records_;
     std::map<job_id, std::set<std::string>> trackers_;
-    local_status_mirror* mirror_{nullptr};
+    std::shared_ptr<fake_channel_hub> hub_;
     std::optional<job_store_fault> fault_;
 
     std::atomic<std::size_t> create_run_calls_{0};

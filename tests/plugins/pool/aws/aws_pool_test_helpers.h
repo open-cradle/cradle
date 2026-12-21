@@ -23,6 +23,7 @@
 #include <cradle/inner/storage/digest.h>
 
 #include "fake_dispatch.h"
+#include "fake_status_channel.h"
 #include "mixed_tree.h"
 #include "test_clock.h"
 
@@ -47,6 +48,34 @@ wait_for_condition(
         std::this_thread::sleep_for(std::chrono::milliseconds{2});
     }
     return true;
+}
+
+// After channel reconnected, moves clock in steps of step until a receive
+// with no fault waits on channel, and the channel holds no message. Then
+// the status sync component applied each held message. Returns false when
+// this does not occur after max_steps steps.
+//
+// The status sync component computes the deadline of its backoff wait from
+// the clock. When the clock moves while the component computes the
+// deadline, one step is not sufficient. Thus, this function moves the
+// clock again until the receive starts. Each step must be longer than the
+// longest backoff wait of the test.
+inline bool
+advance_until_idle_receive(
+    test_clock& clock,
+    fake_status_channel& channel,
+    std::chrono::seconds step,
+    int max_steps = 20)
+{
+    for (int i = 0; i < max_steps; ++i)
+    {
+        clock.advance(step);
+        if (channel.wait_for_idle_receive(std::chrono::milliseconds{500}) != 0)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 // On destruction, makes each job of dispatch run with no clock wait. A test

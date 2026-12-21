@@ -49,6 +49,8 @@ TEST_CASE("aws pool long run: a 12 h job ends succeeded with no error", tag)
     job_id const id{cppcoro::sync_wait(env.pool().submit(job.spec))};
     REQUIRE(wait_for_condition(
         [&] { return env.dispatch().started_jobs() == 1; }));
+    // The running status reaches the mirror through the channel.
+    REQUIRE(env.wait_for_status_sync());
 
     // The observe loop has no deadline: it polls through the full run.
     non_caching_request_resolution_context ctx{env.resources()};

@@ -16,6 +16,7 @@
 #include <cradle/plugins/pool/aws/authoritative_job_store_intf.h>
 #include <cradle/plugins/pool/aws/job_dispatch_intf.h>
 #include <cradle/plugins/pool/aws/remote_storage.h>
+#include <cradle/plugins/pool/aws/status_channel_intf.h>
 
 namespace cradle {
 
@@ -54,6 +55,12 @@ std::unique_ptr<job_dispatch_intf>
 make_aws_dispatch(dispatch_config)
 {
     throw_not_available("make_aws_dispatch");
+}
+
+std::unique_ptr<status_channel_intf>
+make_aws_status_channel(remote_storage_config, std::string)
+{
+    throw_not_available("make_aws_status_channel");
 }
 
 } // namespace cradle

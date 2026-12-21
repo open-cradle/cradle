@@ -26,12 +26,14 @@
 #include <cradle/plugins/pool/aws/aws_pool_config_keys.h>
 #include <cradle/plugins/pool/aws/aws_pool_errors.h>
 #include <cradle/plugins/pool/aws/pool_registration.h>
+#include <cradle/plugins/pool/aws/status_sync.h>
 #include <cradle/plugins/pool/aws/versioned_job_record.h>
 
 #include "aws_pool_test_helpers.h"
 #include "fake_aws_pool_env.h"
 #include "fake_dispatch.h"
 #include "fake_job_store.h"
+#include "fake_status_channel.h"
 #include "test_clock.h"
 
 using namespace cradle;
@@ -636,7 +638,9 @@ TEST_CASE("local status mirror: registration uses the clock seam", tag)
     pool_intf& pool{resources.pool(options.pool_name)};
     auto& mirror{dynamic_cast<local_status_mirror&>(pool.mutable_store())};
     auto const& view{dynamic_cast<pool_job_status_view_intf const&>(pool)};
-    jobs->set_mirror(&mirror);
+    auto* const sync{find_aws_status_sync(pool)};
+    REQUIRE(sync != nullptr);
+    fake_status_channel& channel{jobs->hub()->channel_for(options.client_id)};
 
     // Submit a real job with a blob input and an int input. The start delay
     // keeps the job queued.
@@ -656,8 +660,13 @@ TEST_CASE("local status mirror: registration uses the clock seam", tag)
     REQUIRE(queued->confidence == status_confidence::confirmed);
 
     // The window comes from the config, and the time comes from the clock
-    // of make_clock. The steady clock would not move 30 s in this test.
-    mirror.mark_all_unconfirmed(staleness_reason::disconnected);
+    // of make_clock. The steady clock would not move 30 s in this test. A
+    // disconnect of the channel makes the sync component mark the entries
+    // unconfirmed. While the channel is disconnected, no receive confirms
+    // them again.
+    channel.disconnect();
+    REQUIRE(wait_for_condition(
+        [&] { return sync->state() == sync_state::disconnected; }));
     clock.advance(pool_window - std::chrono::milliseconds{1});
     auto const inside{view.find_job_status(job.key)};
     REQUIRE(inside.has_value());
@@ -673,5 +682,7 @@ TEST_CASE("local status mirror: registration uses the clock seam", tag)
         cppcoro::sync_wait(mirror.get(job_record_key(id))),
         aws_status_stale_error);
 
+    cppcoro::sync_wait(sync->shutdown());
+    REQUIRE(sync->state() == sync_state::stopped);
     dispatch->stop();
 }

@@ -5,6 +5,8 @@
 #include <string>
 #include <utility>
 
+#include <cppcoro/sync_wait.hpp>
+
 #include "../../../support/inner_service.h"
 #include <cradle/inner/pool/pool_config_keys.h>
 #include <cradle/inner/pool/pool_intf.h>
@@ -17,9 +19,11 @@
 #include <cradle/plugins/pool/aws/aws_pool_config_keys.h>
 #include <cradle/plugins/pool/aws/local_status_mirror.h>
 #include <cradle/plugins/pool/aws/pool_registration.h>
+#include <cradle/plugins/pool/aws/status_sync.h>
 
 #include "fake_dispatch.h"
 #include "fake_job_store.h"
+#include "fake_status_channel.h"
 
 namespace cradle {
 
@@ -53,6 +57,8 @@ make_fake_aws_pool_factories(
     fake_job_store** jobs,
     fake_dispatch** dispatch)
 {
+    // The hub uses the prefix of make_fake_aws_pool_config.
+    auto hub{std::make_shared<fake_channel_hub>(clock, "fake-status-")};
     aws_pool_factories factories;
     factories.make_cas = [cas](remote_storage_config config) {
         auto store{make_memory_cas(config.store_name)};
@@ -65,11 +71,16 @@ make_fake_aws_pool_factories(
         return store;
     };
     factories.make_job_store
-        = [jobs](remote_storage_config config, aws_job_store_settings) {
+        = [jobs, hub](remote_storage_config config, aws_job_store_settings) {
               auto store{std::make_unique<fake_job_store>(config.store_name)};
+              store->set_hub(hub);
               *jobs = store.get();
               return std::unique_ptr<authoritative_job_store_intf>{
                   std::move(store)};
+          };
+    factories.make_status_channel
+        = [hub](remote_storage_config, std::string channel_name) {
+              return hub->open_channel(channel_name);
           };
     factories.make_dispatch
         = [&resources, &clock, start_delay, cas, ac, jobs, dispatch](
@@ -90,6 +101,7 @@ make_fake_aws_pool_factories(
               *dispatch = fake.get();
               return std::unique_ptr<job_dispatch_intf>{std::move(fake)};
           };
+    factories.make_clock = [&clock] { return make_test_clock_ref(clock); };
     return factories;
 }
 
@@ -110,15 +122,50 @@ fake_aws_pool_env::fake_aws_pool_env(fake_aws_pool_options options)
             &dispatch_));
     mirror_ = &dynamic_cast<local_status_mirror&>(
         resources_->pool(options_.pool_name).mutable_store());
-    jobs_->set_mirror(mirror_);
+    sync_ = find_aws_status_sync(resources_->pool(options_.pool_name));
+    if (sync_ == nullptr)
+    {
+        throw std::logic_error{"the AWS pool has no status sync component"};
+    }
 }
 
 fake_aws_pool_env::~fake_aws_pool_env()
 {
+    // The pool also stops the sync component before it is destroyed. This
+    // explicit stop makes sure that the sync component does not apply a
+    // write of the fake dispatch while the dispatch stops.
+    stop_sync();
     if (dispatch_ != nullptr)
     {
         dispatch_->stop();
     }
+}
+
+void
+fake_aws_pool_env::stop_sync()
+{
+    if (sync_ != nullptr)
+    {
+        cppcoro::sync_wait(sync_->shutdown());
+    }
+}
+
+fake_channel_hub&
+fake_aws_pool_env::hub()
+{
+    return *jobs_->hub();
+}
+
+fake_status_channel&
+fake_aws_pool_env::channel()
+{
+    return hub().channel_for(options_.client_id);
+}
+
+bool
+fake_aws_pool_env::wait_for_status_sync()
+{
+    return channel().wait_for_idle_receive() != 0;
 }
 
 pool_intf&

@@ -8,6 +8,7 @@
 #include <string>
 #include <utility>
 
+#include <cppcoro/sync_wait.hpp>
 #include <cppcoro/task.hpp>
 #include <fmt/format.h>
 
@@ -25,6 +26,8 @@
 #include <cradle/plugins/pool/aws/client_identity.h>
 #include <cradle/plugins/pool/aws/clock_intf.h>
 #include <cradle/plugins/pool/aws/local_status_mirror.h>
+#include <cradle/plugins/pool/aws/status_channel_intf.h>
+#include <cradle/plugins/pool/aws/status_sync.h>
 
 namespace cradle {
 
@@ -45,20 +48,6 @@ constexpr std::size_t min_receive_wait_s{1};
 constexpr std::size_t max_receive_wait_s{20};
 constexpr std::size_t min_inflight_stale_after_h{13};
 
-// The settings of the status sync component. This form of the pool has no
-// sync component. The dispatcher reads and validates these settings now, so
-// that a configuration that is not valid fails at registration. The local
-// status mirror uses the staleness window.
-struct sync_values
-{
-    std::chrono::seconds staleness_window;
-    std::chrono::hours offline_window;
-    std::chrono::seconds resync_bound;
-    std::chrono::seconds receive_wait;
-    std::chrono::seconds reconcile_interval;
-    std::size_t reconcile_batch_max;
-};
-
 // All settings that the dispatcher reads from the config.
 struct registration_values
 {
@@ -70,10 +59,11 @@ struct registration_values
     std::string dispatch_resource;
     std::string endpoint_override;
     std::string status_queue_prefix;
+    std::string status_channel_name;
     std::optional<std::string> mirror_store;
     aws_credential_settings credentials;
     std::unique_ptr<client_identity_provider_intf> identity;
-    sync_values sync;
+    status_sync_settings sync;
     aws_pool_settings pool;
 };
 
@@ -91,10 +81,13 @@ read_nonempty_string(service_config const& config, std::string const& key)
     return value;
 }
 
-sync_values
-read_sync_values(service_config const& config)
+// Reads the settings of the status sync component. The local status mirror
+// also uses the staleness window. No key sets retry_backoff_cap, thus it
+// keeps its default value.
+status_sync_settings
+read_sync_settings(service_config const& config)
 {
-    sync_values values;
+    status_sync_settings values;
     values.staleness_window
         = std::chrono::seconds{config.get_number_or_default(
             aws_pool_config_keys::STALENESS_WINDOW_S,
@@ -176,7 +169,9 @@ read_registration_values(service_config const& config)
         = config.get_optional_string(aws_pool_config_keys::MIRROR_STORE);
     values.credentials = read_aws_credential_settings(config);
     values.identity = make_configured_client_identity_provider(config);
-    values.sync = read_sync_values(config);
+    values.status_channel_name = make_status_channel_name(
+        values.status_queue_prefix, values.identity->client_id());
+    values.sync = read_sync_settings(config);
     values.pool = read_pool_settings(config);
     return values;
 }
@@ -222,27 +217,74 @@ require_component(std::unique_ptr<T> component, char const* what)
 }
 
 // The pool that the dispatcher registers. It owns the components of an
-// aws_pool and the aws_pool, and gives each call to the aws_pool. The
-// members are destroyed in the opposite order of their declaration. Thus,
-// the pool is destroyed first, the mirror is destroyed before the clock and
-// the job store, and the dispatch is destroyed before the job store.
+// aws_pool and the aws_pool, and gives each call to the aws_pool. It also
+// owns the status channel and the status sync component, when they are
+// there.
+//
+// The destructor stops the status sync component first. Then the members
+// are destroyed in the opposite order of their declaration. Thus, the pool
+// is destroyed first, the sync component is destroyed before the mirror
+// and the channel, the mirror is destroyed before the clock and the job
+// store, and the dispatch is destroyed before the job store.
 class owning_aws_pool : public pool_intf, public pool_job_status_view_intf
 {
  public:
+    // channel can be null. Then the pool has no status sync component.
     owning_aws_pool(
         std::unique_ptr<client_identity_provider_intf> identity,
         std::unique_ptr<authoritative_job_store_intf> jobs,
+        std::unique_ptr<status_channel_intf> channel,
         std::unique_ptr<job_dispatch_intf> dispatch,
         std::unique_ptr<clock_intf> clock,
-        std::chrono::seconds staleness_window,
+        status_sync_settings const& sync_settings,
         std::string mirror_name)
         : identity_{std::move(identity)},
           jobs_{std::move(jobs)},
+          channel_{std::move(channel)},
           dispatch_{std::move(dispatch)},
           clock_{std::move(clock)},
           mirror_{std::make_unique<local_status_mirror>(
-              std::move(mirror_name), *jobs_, staleness_window, *clock_)}
+              std::move(mirror_name),
+              *jobs_,
+              sync_settings.staleness_window,
+              *clock_)}
     {
+        if (channel_)
+        {
+            sync_ = std::make_unique<status_sync>(
+                *mirror_, *channel_, *jobs_, *clock_, sync_settings);
+        }
+    }
+
+    // Stops the status sync component before the members are destroyed.
+    ~owning_aws_pool() override
+    {
+        if (sync_)
+        {
+            cppcoro::sync_wait(sync_->shutdown());
+        }
+    }
+
+    owning_aws_pool(owning_aws_pool const&) = delete;
+    owning_aws_pool&
+    operator=(owning_aws_pool const&)
+        = delete;
+
+    // Starts the status sync component, if there is one.
+    void
+    start_sync()
+    {
+        if (sync_)
+        {
+            sync_->start();
+        }
+    }
+
+    // Returns the status sync component, or nullptr when there is none.
+    status_sync*
+    sync()
+    {
+        return sync_.get();
     }
 
     // Makes the aws_pool on the owned components, through make_aws_pool.
@@ -315,9 +357,11 @@ class owning_aws_pool : public pool_intf, public pool_job_status_view_intf
  private:
     std::unique_ptr<client_identity_provider_intf> identity_;
     std::unique_ptr<authoritative_job_store_intf> jobs_;
+    std::unique_ptr<status_channel_intf> channel_;
     std::unique_ptr<job_dispatch_intf> dispatch_;
     std::unique_ptr<clock_intf> clock_;
     std::unique_ptr<local_status_mirror> mirror_;
+    std::unique_ptr<status_sync> sync_;
     std::unique_ptr<pool_intf> pool_;
     // The job status view of pool_. pool_ owns the object.
     pool_job_status_view_intf const* view_{nullptr};
@@ -328,7 +372,9 @@ class owning_aws_pool : public pool_intf, public pool_job_status_view_intf
 void
 register_aws_pool_from_config(inner_resources& resources)
 {
-    register_aws_pool_from_config(resources, aws_pool_factories{});
+    aws_pool_factories factories;
+    factories.make_status_channel = &make_aws_status_channel;
+    register_aws_pool_from_config(resources, factories);
 }
 
 void
@@ -362,30 +408,57 @@ register_aws_pool_from_config(
     auto& ac{*ac_owner};
     resources.set_ac_store(std::move(ac_owner));
 
-    // Step 3: the authoritative job store and the dispatch.
+    // Step 3: the authoritative job store, the status channel, and the
+    // dispatch.
     auto jobs{require_component(
         factories.make_job_store(
             make_storage_config(
                 values, name + "/jobs", values.mutable_resource),
             aws_job_store_settings{}),
         "job store")};
+    std::unique_ptr<status_channel_intf> channel;
+    if (factories.make_status_channel)
+    {
+        channel = require_component(
+            factories.make_status_channel(
+                make_storage_config(
+                    values,
+                    name + "/status_channel",
+                    values.status_channel_name),
+                values.status_channel_name),
+            "status channel");
+    }
     auto dispatch{require_component(
         factories.make_dispatch(make_dispatch_config(values)), "dispatch")};
 
-    // Step 4: the clock and the local status mirror. The owning pool makes
-    // the mirror on the owned job store and clock.
+    // Step 4: the clock, the local status mirror, and the status sync
+    // component. The owning pool makes the mirror and the sync component
+    // on the owned job store, channel, and clock.
     auto clock{require_component(factories.make_clock(), "clock")};
 
     // Step 5: the pool, which owns the components.
     auto pool{std::make_unique<owning_aws_pool>(
         std::move(values.identity),
         std::move(jobs),
+        std::move(channel),
         std::move(dispatch),
         std::move(clock),
-        values.sync.staleness_window,
+        values.sync,
         name + "/mirror")};
     pool->make_pool(name, cas, ac, std::move(values.pool));
+    auto& registered{*pool};
     resources.set_pool(std::move(pool), true);
+
+    // Step 6: start the status sync component. The resources own the pool
+    // now, and the pool stops the component before it is destroyed.
+    registered.start_sync();
+}
+
+status_sync*
+find_aws_status_sync(pool_intf& pool)
+{
+    auto* const owner{dynamic_cast<owning_aws_pool*>(&pool)};
+    return owner != nullptr ? owner->sync() : nullptr;
 }
 
 } // namespace cradle

@@ -15,11 +15,14 @@ namespace cradle {
 
 class ac_intf;
 class cas_intf;
+class fake_channel_hub;
 class fake_dispatch;
 class fake_job_store;
+class fake_status_channel;
 class local_status_mirror;
 class pool_intf;
 class pool_job_status_view_intf;
+class status_sync;
 struct aws_pool_factories;
 
 // The options of a fake-based AWS pool.
@@ -38,9 +41,17 @@ service_config_map
 make_fake_aws_pool_config(fake_aws_pool_options const& options);
 
 // Returns factories that make the fakes: a memory CAS, a memory action
-// cache, a fake_job_store, and a fake_dispatch. After each factory call,
-// the matching pointer argument refers to the new object. The objects that
-// the pointers refer to are owned by resources and by the pool.
+// cache, a fake_job_store, a fake status channel, a fake_dispatch, and a
+// clock that gives the time of clock. After each factory call, the
+// matching pointer argument refers to the new object. The objects that the
+// pointers refer to are owned by resources and by the pool.
+//
+// The factories make one fake_channel_hub with the prefix of
+// make_fake_aws_pool_config. The job store sends each write to the hub
+// (see fake_job_store::hub()), and make_status_channel gives a handle to
+// the channel of the hub. Thus, status reaches the local status mirror
+// only through the channel and the status sync component. The caller must
+// keep clock valid for the life of the pool.
 aws_pool_factories
 make_fake_aws_pool_factories(
     inner_resources& resources,
@@ -53,13 +64,16 @@ make_fake_aws_pool_factories(
 
 // An AWS pool on the fakes, built through the real registration dispatcher
 // register_aws_pool_from_config and its factory seam. The fake job store
-// pushes each write into the local status mirror of the pool.
+// sends each write to the fake status channel of each tracker. The status
+// sync component of the pool applies the messages of the channel of this
+// client to the local status mirror.
 class fake_aws_pool_env
 {
  public:
     explicit fake_aws_pool_env(fake_aws_pool_options options = {});
 
-    // Stops the fake dispatch before the resources are destroyed.
+    // Stops the status sync component, then the fake dispatch, before the
+    // resources are destroyed.
     ~fake_aws_pool_env();
 
     fake_aws_pool_env(fake_aws_pool_env const&) = delete;
@@ -123,6 +137,32 @@ class fake_aws_pool_env
         return *mirror_;
     }
 
+    // The status sync component of the pool.
+    status_sync&
+    sync()
+    {
+        return *sync_;
+    }
+
+    // The hub to which the fake job store sends each write.
+    fake_channel_hub&
+    hub();
+
+    // The status channel of this client.
+    fake_status_channel&
+    channel();
+
+    // Blocks until the sync component applied each message of the channel
+    // of this client, and waits for the next message. Returns false when
+    // the real-time limit of the channel ends first.
+    bool
+    wait_for_status_sync();
+
+    // Stops the status sync component through shutdown(). Does nothing
+    // when the component is stopped already.
+    void
+    stop_sync();
+
  private:
     fake_aws_pool_options options_;
     // The clock must outlive the fake dispatch, thus it comes first.
@@ -133,6 +173,7 @@ class fake_aws_pool_env
     fake_job_store* jobs_{nullptr};
     fake_dispatch* dispatch_{nullptr};
     local_status_mirror* mirror_{nullptr};
+    status_sync* sync_{nullptr};
 };
 
 } // namespace cradle

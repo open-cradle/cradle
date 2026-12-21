@@ -9,6 +9,7 @@
 #include <vector>
 
 #include <catch2/catch.hpp>
+#include <cppcoro/sync_wait.hpp>
 
 #include <cradle/inner/pool/pool_config_keys.h>
 #include <cradle/inner/pool/pool_intf.h>
@@ -20,10 +21,12 @@
 #include <cradle/inner/storage/mutable_store_intf.h>
 #include <cradle/plugins/pool/aws/aws_pool_config_keys.h>
 #include <cradle/plugins/pool/aws/local_status_mirror.h>
+#include <cradle/plugins/pool/aws/status_sync.h>
 
 #include "fake_aws_pool_env.h"
 #include "fake_dispatch.h"
 #include "fake_job_store.h"
+#include "fake_status_channel.h"
 #include "test_clock.h"
 
 using namespace cradle;
@@ -39,6 +42,8 @@ struct counting_factories
     std::vector<std::string> calls;
     std::vector<remote_storage_config> storage_configs;
     std::vector<dispatch_config> dispatch_configs;
+    std::vector<remote_storage_config> channel_configs;
+    std::vector<std::string> channel_names;
     cas_intf* cas{nullptr};
     ac_intf* ac{nullptr};
     fake_job_store* jobs{nullptr};
@@ -76,12 +81,22 @@ struct counting_factories
             storage_configs.push_back(config);
             return f(std::move(config), settings);
         };
+        counting.make_status_channel
+            = [this, f = fakes.make_status_channel](
+                  remote_storage_config config, std::string name) {
+                  calls.push_back("status_channel");
+                  channel_configs.push_back(config);
+                  channel_names.push_back(name);
+                  return f(std::move(config), std::move(name));
+              };
         counting.make_dispatch
             = [this, f = fakes.make_dispatch](dispatch_config config) {
                   calls.push_back("dispatch");
                   dispatch_configs.push_back(config);
                   return f(std::move(config));
               };
+        // The clock is not counted. It gives the time of the test clock.
+        counting.make_clock = fakes.make_clock;
         return counting;
     }
 };
@@ -118,7 +133,7 @@ require_accepted(service_config_map const& config)
     counting_factories factories;
     REQUIRE_NOTHROW(register_aws_pool_from_config(
         resources, factories.make(resources, clock)));
-    REQUIRE(factories.calls.size() == 4);
+    REQUIRE(factories.calls.size() == 5);
     REQUIRE_NOTHROW(resources.pool());
 }
 
@@ -137,7 +152,8 @@ TEST_CASE("aws pool registration builds the pool on the factories", tag)
     // The dispatcher calls each factory one time, in the documented order.
     REQUIRE(
         factories.calls
-        == std::vector<std::string>{"cas", "ac", "job_store", "dispatch"});
+        == std::vector<std::string>{
+            "cas", "ac", "job_store", "status_channel", "dispatch"});
 
     // Each factory receives the configured values.
     REQUIRE(factories.storage_configs.size() == 3);
@@ -153,6 +169,19 @@ TEST_CASE("aws pool registration builds the pool on the factories", tag)
         == options.pool_name + "/dispatch");
     REQUIRE(factories.dispatch_configs[0].resource_id == "fake-dispatch");
 
+    // The status channel factory receives the name from the prefix and the
+    // client id.
+    REQUIRE(
+        factories.channel_names
+        == std::vector<std::string>{"fake-status-" + options.client_id});
+    REQUIRE(factories.channel_configs.size() == 1);
+    REQUIRE(
+        factories.channel_configs[0].store_name
+        == options.pool_name + "/status_channel");
+    REQUIRE(
+        factories.channel_configs[0].resource_id
+        == "fake-status-" + options.client_id);
+
     // The pool is the default pool, refers to the made stores, gives the
     // local status mirror from mutable_store(), and realizes the view.
     pool_intf& pool{resources.pool()};
@@ -163,6 +192,52 @@ TEST_CASE("aws pool registration builds the pool on the factories", tag)
     REQUIRE(
         dynamic_cast<local_status_mirror*>(&pool.mutable_store()) != nullptr);
     REQUIRE(dynamic_cast<pool_job_status_view_intf*>(&pool) != nullptr);
+
+    // The pool has a status sync component, which runs. The pool stops it
+    // before it is destroyed. This test stops it first.
+    auto* const sync{find_aws_status_sync(pool)};
+    REQUIRE(sync != nullptr);
+    REQUIRE(sync->state() == sync_state::live);
+    cppcoro::sync_wait(sync->shutdown());
+    REQUIRE(sync->state() == sync_state::stopped);
+}
+
+TEST_CASE("aws pool registration rejects a status channel name above 80", tag)
+{
+    // The name is the prefix, then the client id. A name of 80 characters
+    // is accepted, and a name of 81 characters is rejected before a
+    // factory call.
+    std::string const client_id{"client_a"};
+    auto config{make_valid_config()};
+    config[aws_pool_config_keys::CLIENT_ID] = client_id;
+
+    config[aws_pool_config_keys::STATUS_QUEUE_PREFIX]
+        = std::string(81 - client_id.size(), 'p');
+    require_rejected(config);
+
+    config[aws_pool_config_keys::STATUS_QUEUE_PREFIX]
+        = std::string(80 - client_id.size(), 'p');
+    test_clock clock;
+    inner_resources resources{service_config{config}};
+    counting_factories factories;
+    // The fake hub accepts only its own prefix. Thus, this factory makes a
+    // channel on a separate hub.
+    auto made{factories.make(resources, clock)};
+    auto hub{std::make_shared<fake_channel_hub>(
+        clock, std::string(80 - client_id.size(), 'p'))};
+    made.make_status_channel
+        = [&factories, hub](remote_storage_config, std::string name) {
+              factories.calls.push_back("status_channel");
+              factories.channel_names.push_back(name);
+              return hub->open_channel(name);
+          };
+    REQUIRE_NOTHROW(register_aws_pool_from_config(resources, made));
+    REQUIRE(factories.calls.size() == 5);
+    REQUIRE(factories.channel_names.size() == 1);
+    REQUIRE(factories.channel_names[0].size() == 80);
+    REQUIRE(
+        factories.channel_names[0]
+        == std::string(80 - client_id.size(), 'p') + client_id);
 }
 
 TEST_CASE("aws pool registration rejects aws/receive_wait_s above 20", tag)

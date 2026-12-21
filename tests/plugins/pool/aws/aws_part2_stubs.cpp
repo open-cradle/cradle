@@ -10,6 +10,7 @@
 #include <cradle/plugins/pool/aws/authoritative_job_store_intf.h>
 #include <cradle/plugins/pool/aws/job_dispatch_intf.h>
 #include <cradle/plugins/pool/aws/remote_storage.h>
+#include <cradle/plugins/pool/aws/status_channel_intf.h>
 
 using namespace cradle;
 
@@ -74,5 +75,14 @@ TEST_CASE("part 2 stubs: each remote factory is not available", tag)
             make_aws_dispatch(config),
             Contains("make_aws_dispatch") && Contains(not_available));
         REQUIRE_THROWS_AS(make_aws_dispatch(config), config_error);
+    }
+    SECTION("make_aws_status_channel")
+    {
+        REQUIRE_THROWS_WITH(
+            make_aws_status_channel(make_storage_config(), "status-1"),
+            Contains("make_aws_status_channel") && Contains(not_available));
+        REQUIRE_THROWS_AS(
+            make_aws_status_channel(make_storage_config(), "status-1"),
+            config_error);
     }
 }

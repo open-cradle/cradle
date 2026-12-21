@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <memory>
 #include <mutex>
 
@@ -63,14 +64,32 @@ class test_clock
     wait_until(duration deadline, std::atomic<bool> const& stop)
     {
         std::unique_lock lock{mutex_};
+        ++waiters_;
+        // Tell wait_for_waiters that a waiter came.
+        changed_.notify_all();
         changed_.wait(lock, [&] { return now_ >= deadline || stop.load(); });
+        --waiters_;
         return now_ >= deadline;
+    }
+
+    // Blocks until n or more callers wait in wait_until, thus the deadline
+    // of each is fixed. Returns false when the real-time limit ends first.
+    // A test uses this member to move the clock only after a different
+    // thread started its wait.
+    bool
+    wait_for_waiters(
+        std::size_t n,
+        std::chrono::milliseconds limit = std::chrono::milliseconds{10000})
+    {
+        std::unique_lock lock{mutex_};
+        return changed_.wait_for(lock, limit, [&] { return waiters_ >= n; });
     }
 
  private:
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     duration now_{0};
+    std::size_t waiters_{0};
 };
 
 // A clock_intf that gives the time of a test_clock. The time of the
