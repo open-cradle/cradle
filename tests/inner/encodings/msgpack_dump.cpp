@@ -115,7 +115,7 @@ TEST_CASE("dump_msgpack_object boolean", "[encodings][msgpack_dump]")
     REQUIRE(dump_packed(true) == "BOOLEAN true\n");
     REQUIRE(dump_packed(false) == "BOOLEAN false\n");
 }
-// Test for nil
+
 TEST_CASE("dump_msgpack_object nil", "[encodings][msgpack_dump]")
 {
     REQUIRE(dump_packed(msgpack::type::nil_t{}) == "NIL\n");
