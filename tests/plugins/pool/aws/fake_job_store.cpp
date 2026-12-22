@@ -1,11 +1,11 @@
 #include "fake_job_store.h"
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -186,47 +186,140 @@ fake_job_store::unregister_tracker(job_id id, std::string client)
     co_return;
 }
 
+std::optional<fake_job_store::detach_hook>
+fake_job_store::take_detach_hook(detach_race_order order)
+{
+    std::scoped_lock lock{mutex_};
+    if (!detach_hook_ || detach_hook_->order != order)
+    {
+        return std::nullopt;
+    }
+    auto hook{std::move(detach_hook_)};
+    detach_hook_.reset();
+    return hook;
+}
+
 cppcoro::task<detach_outcome>
 fake_job_store::detach_tracker(
     job_id id, std::string client, bool cancel_if_last)
 {
-    throw_if_fault();
+    ++detach_tracker_calls_;
+    if (auto const fault{take_method_fault(job_store_method::detach_tracker)})
     {
+        throw_fault(fault->fault);
+    }
+    throw_if_fault();
+
+    // The passes of the AWS-side procedure. Each pass reads the tracker
+    // list and the record, and then does one conditional step. A failed
+    // condition starts the next pass.
+    for (int pass{0}; pass != detach_retry_max; ++pass)
+    {
+        // Step 1: the read.
+        std::set<std::string> held_trackers;
+        std::optional<versioned_job_record> held_record;
+        {
+            std::scoped_lock lock{mutex_};
+            auto const it{trackers_.find(id)};
+            if (it != trackers_.end())
+            {
+                held_trackers = it->second;
+            }
+            auto const record_it{records_.find(id)};
+            if (record_it != records_.end())
+            {
+                held_record = record_it->second;
+            }
+        }
+
+        // Step 2.
+        if (!held_trackers.contains(client))
+        {
+            co_return detach_outcome::not_tracked;
+        }
+
+        // Step 3: a terminal record (or an absent record) keeps its
+        // status.
+        if (!held_record || is_terminal(held_record->record.status))
+        {
+            std::scoped_lock lock{mutex_};
+            auto const it{trackers_.find(id)};
+            if (it == trackers_.end() || it->second.erase(client) == 0)
+            {
+                continue;
+            }
+            co_return it->second.empty() ? detach_outcome::last_run_terminal
+                                         : detach_outcome::others_remain;
+        }
+        bool const sole{held_trackers.size() == 1};
+
+        // Step 4: the R1 transaction. It removes the last tracker entry
+        // and writes cancelled in one step, under the lock of the store.
+        if (sole && cancel_if_last)
+        {
+            if (auto hook{
+                    take_detach_hook(detach_race_order::before_transaction)})
+            {
+                hook->action();
+            }
+            if (!try_last_detach_transaction(id, client, *held_record))
+            {
+                continue;
+            }
+            if (auto hook{
+                    take_detach_hook(detach_race_order::after_transaction)})
+            {
+                hook->action();
+            }
+            co_return detach_outcome::last_run_cancelled;
+        }
+
+        // Step 5: other tracker entries remain, or cancel_if_last is false.
+        // Then the run continues, also with no tracker entry.
         std::scoped_lock lock{mutex_};
         auto const it{trackers_.find(id)};
         if (it == trackers_.end() || it->second.erase(client) == 0)
         {
-            co_return detach_outcome::not_tracked;
+            continue;
         }
-        if (!it->second.empty())
-        {
-            co_return detach_outcome::others_remain;
-        }
-        auto const record_it{records_.find(id)};
-        if (record_it == records_.end()
-            || is_terminal(record_it->second.record.status))
-        {
-            co_return detach_outcome::last_run_terminal;
-        }
-        if (!cancel_if_last)
-        {
-            throw std::logic_error{fmt::format(
-                "{}: no detach outcome for the last tracker of a live run "
-                "with no cancel",
-                name_)};
-        }
-        auto& held{record_it->second};
-        held.record.status = job_status::cancelled;
-        held.version += 1;
-        held.wait_reason.reset();
-        // The cancel and the removal of the tracker entry are one step.
-        // The client that detached gets the cancel too.
-        if (hub_)
-        {
-            hub_->fan_out(held, std::set<std::string>{client});
-        }
+        co_return detach_outcome::others_remain;
     }
-    co_return detach_outcome::last_run_cancelled;
+    throw aws_transport_error{
+        fmt::format("{}: detach contention for job {}", name_, id)};
+}
+
+bool
+fake_job_store::try_last_detach_transaction(
+    job_id const& id,
+    std::string const& client,
+    versioned_job_record const& read)
+{
+    std::scoped_lock lock{mutex_};
+    // Condition (a): the tracker list holds only client.
+    auto const it{trackers_.find(id)};
+    if (it == trackers_.end() || it->second.size() != 1
+        || !it->second.contains(client))
+    {
+        return false;
+    }
+    // Condition (b): the record did not change after the read, and it is
+    // queued or running.
+    auto const record_it{records_.find(id)};
+    if (record_it == records_.end()
+        || record_it->second.version != read.version
+        || is_terminal(record_it->second.record.status))
+    {
+        return false;
+    }
+    it->second.erase(client);
+    auto& held{record_it->second};
+    held.record.status = job_status::cancelled;
+    held.version += 1;
+    held.wait_reason.reset();
+    // The fan-out reads the tracker list after the transaction. The list
+    // is empty, thus no channel gets the cancel, as on the AWS side.
+    fan_out_locked(held);
+    return true;
 }
 
 cppcoro::task<std::optional<versioned_job_record>>
@@ -397,6 +490,25 @@ std::size_t
 fake_job_store::replace_stale_run_calls() const
 {
     return replace_stale_run_calls_;
+}
+
+std::size_t
+fake_job_store::detach_tracker_calls() const
+{
+    return detach_tracker_calls_;
+}
+
+void
+fake_job_store::set_last_detach_hook(
+    detach_race_order order, std::function<void()> action)
+{
+    std::scoped_lock lock{mutex_};
+    if (!action)
+    {
+        detach_hook_.reset();
+        return;
+    }
+    detach_hook_ = detach_hook{order, std::move(action)};
 }
 
 void

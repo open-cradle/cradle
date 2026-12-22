@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <future>
 #include <memory>
@@ -410,6 +411,151 @@ run_case_7(job_store_factory const& make_store)
     }
 }
 
+// Case 5: detach_tracker gives each detach_outcome in its case: not
+// tracked, others remain, last run cancelled (version + 1), and last run
+// terminal (status kept).
+void
+run_case_5(job_store_factory const& make_store)
+{
+    auto store{make_store()};
+    std::string const a{"client_a"};
+    std::string const b{"client_b"};
+    std::string const c{"client_c"};
+
+    auto const require_record
+        = [&store](job_id const& id, job_status status, std::uint64_t ver) {
+              auto const record{cppcoro::sync_wait(store->get_record(id))};
+              REQUIRE(record.has_value());
+              REQUIRE(record->record.status == status);
+              REQUIRE(record->version == ver);
+          };
+
+    // A live run with three trackers.
+    job_id const id{make_run(*store, a)};
+    cppcoro::sync_wait(store->register_tracker(id, b));
+    cppcoro::sync_wait(store->register_tracker(id, c));
+
+    // Not tracked: a client with no tracker entry. Nothing changes.
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(id, "client_x", true))
+        == detach_outcome::not_tracked);
+    require_record(id, job_status::queued, 1);
+
+    // Others remain: the run continues, with and without cancel_if_last.
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(id, a, true))
+        == detach_outcome::others_remain);
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(id, b, false))
+        == detach_outcome::others_remain);
+    require_record(id, job_status::queued, 1);
+
+    // A second detach of the same client: not tracked.
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(id, a, true))
+        == detach_outcome::not_tracked);
+
+    // Last run cancelled: the last tracker entry of a live run goes, and
+    // the same step writes cancelled at the next version.
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(id, c, true))
+        == detach_outcome::last_run_cancelled);
+    require_record(id, job_status::cancelled, 2);
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(id, c, true))
+        == detach_outcome::not_tracked);
+
+    // A terminal record: others remain while a different tracker entry
+    // stays, then last run terminal. The terminal status and its version
+    // do not change.
+    cppcoro::sync_wait(store->register_tracker(id, a));
+    cppcoro::sync_wait(store->register_tracker(id, b));
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(id, a, true))
+        == detach_outcome::others_remain);
+    require_record(id, job_status::cancelled, 2);
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(id, b, true))
+        == detach_outcome::last_run_terminal);
+    require_record(id, job_status::cancelled, 2);
+
+    // The last tracker entry of a live run, with no cancel: others remain.
+    // The run continues with no tracker entry.
+    job_id const kept{make_run(*store, a)};
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(kept, a, false))
+        == detach_outcome::others_remain);
+    require_record(kept, job_status::queued, 1);
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(kept, a, true))
+        == detach_outcome::not_tracked);
+    require_record(kept, job_status::queued, 1);
+}
+
+// Case 6: a last detach against a concurrent register_tracker never gives
+// a cancelled run with a registered tracker that read a live record (R1).
+// Each round starts the detach and the register-then-read at the same
+// time. Each order can occur. The case examines the result of each round.
+void
+run_case_6(job_store_factory const& make_store)
+{
+    auto store{make_store()};
+    std::string const canceller{"client_a"};
+    std::string const attacher{"client_b"};
+    int const rounds{50};
+    int attached_rounds{0};
+    int cancelled_rounds{0};
+    for (int round = 0; round != rounds; ++round)
+    {
+        INFO("round " << round);
+        job_id const id{make_run(*store, canceller)};
+
+        std::promise<void> go;
+        std::shared_future<void> const gate{go.get_future().share()};
+        auto detach{std::async(std::launch::async, [&, gate] {
+            gate.wait();
+            return cppcoro::sync_wait(
+                store->detach_tracker(id, canceller, true));
+        })};
+        auto attach{std::async(std::launch::async, [&, gate] {
+            gate.wait();
+            cppcoro::sync_wait(store->register_tracker(id, attacher));
+            return cppcoro::sync_wait(store->get_record(id));
+        })};
+        go.set_value();
+        auto const outcome{detach.get()};
+        auto const read{attach.get()};
+        REQUIRE(read.has_value());
+        auto const final_record{cppcoro::sync_wait(store->get_record(id))};
+        REQUIRE(final_record.has_value());
+
+        if (!is_terminal(read->record.status))
+        {
+            // The registration came first. The run stays live for the
+            // attacher, and the attacher is the only tracker.
+            ++attached_rounds;
+            REQUIRE(outcome == detach_outcome::others_remain);
+            REQUIRE(final_record->record.status == job_status::queued);
+            REQUIRE(final_record->version == 1);
+            REQUIRE(
+                cppcoro::sync_wait(store->detach_tracker(id, attacher, true))
+                == detach_outcome::last_run_cancelled);
+        }
+        else
+        {
+            // The transaction came first. The attacher reads cancelled,
+            // thus it does not join the run.
+            ++cancelled_rounds;
+            REQUIRE(outcome == detach_outcome::last_run_cancelled);
+            REQUIRE(read->record.status == job_status::cancelled);
+            REQUIRE(read->version == 2);
+            REQUIRE(final_record->record.status == job_status::cancelled);
+            REQUIRE(final_record->version == 2);
+        }
+    }
+    REQUIRE(attached_rounds + cancelled_rounds == rounds);
+}
+
 // Requires that call throws the error of fault.
 template<typename Call>
 void
@@ -526,6 +672,19 @@ register_job_store_contract_cases(
             "idempotent"),
         prefix,
         [make_store] { run_case_4(make_store); });
+    register_case(
+        make_case_name(
+            prefix,
+            "case 5: detach_tracker gives each detach outcome in its case"),
+        prefix,
+        [make_store] { run_case_5(make_store); });
+    register_case(
+        make_case_name(
+            prefix,
+            "case 6: a last detach and a concurrent attach never join a "
+            "cancelled run"),
+        prefix,
+        [make_store] { run_case_6(make_store); });
     register_case(
         make_case_name(
             prefix,

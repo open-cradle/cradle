@@ -135,13 +135,25 @@ TEST_CASE("aws_pool contract: cancel returns with no error", tag)
         6,
         env.options().input_size_boundary)};
     job_id const id{cppcoro::sync_wait(env.pool().submit(job.spec))};
+    auto& jobs{env.jobs()};
 
-    // This form of the cancel is a best-effort no-op.
+    // The only client detaches. Thus, the job store cancels the run, and
+    // the view of this client shows cancelled.
     REQUIRE_NOTHROW(cppcoro::sync_wait(env.pool().cancel(id)));
-    REQUIRE_NOTHROW(cppcoro::sync_wait(env.pool().cancel("no-such-job")));
+    REQUIRE(jobs.detach_tracker_calls() == 1);
+    REQUIRE(jobs.trackers(id).empty());
+    auto const record{jobs.peek_record(id)};
+    REQUIRE(record.has_value());
+    REQUIRE(record->record.status == job_status::cancelled);
+    REQUIRE(record->version == 2);
     auto const status{env.status_view().find_job_status(job.key)};
     REQUIRE(status.has_value());
-    REQUIRE(status->status == job_status::queued);
+    REQUIRE(status->status == job_status::cancelled);
+
+    // A cancel of an id that the mirror does not track makes no remote
+    // call.
+    REQUIRE_NOTHROW(cppcoro::sync_wait(env.pool().cancel("no-such-job")));
+    REQUIRE(jobs.detach_tracker_calls() == 1);
 }
 
 TEST_CASE("aws_pool contract: an action cache hit gives no submit", tag)

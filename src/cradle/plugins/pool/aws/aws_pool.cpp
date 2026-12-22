@@ -207,9 +207,16 @@ aws_pool::attach_or_replace(
     std::string client)
 {
     job_id const existing_id{existing.id};
-    // When the mirror tracked the run before this call, a failure must not
-    // remove the tracking of the earlier submit.
-    bool const tracked_before{mirror_.find_entry(existing_id).has_value()};
+    // When the mirror tracked the run before this call, and this client did
+    // not detach from it, a failure must not remove the tracking of the
+    // earlier submit. After a cancel, the tracker entry of this client was
+    // removed. Thus, a failure removes the new tracker entry again, but
+    // keeps the detached mirror entry.
+    auto const earlier{mirror_.find_entry(existing_id)};
+    auto const prior{
+        !earlier            ? prior_tracking::none
+        : earlier->detached ? prior_tracking::detached
+                            : prior_tracking::active};
 
     // Step 5: register before the read. Thus, when a last detach races
     // with this attach, the detach fails, or the read gives cancelled.
@@ -226,7 +233,7 @@ aws_pool::attach_or_replace(
     }
     if (read_error)
     {
-        if (!tracked_before)
+        if (prior != prior_tracking::active)
         {
             co_await remove_tracker_best_effort(
                 existing_id, client, "after a failed attach");
@@ -243,7 +250,7 @@ aws_pool::attach_or_replace(
     if (verdict == inflight_verdict::live)
     {
         co_await attach_to_live_run(
-            existing_id, std::move(record), initial, client, tracked_before);
+            existing_id, std::move(record), initial, client, prior);
         co_return attach_outcome::attached;
     }
 
@@ -261,7 +268,7 @@ aws_pool::attach_to_live_run(
     std::optional<versioned_job_record> record,
     versioned_job_record const& initial,
     std::string client,
-    bool tracked_before)
+    prior_tracking prior)
 {
     // Step 6. A present record comes from a strongly consistent read after
     // the registration, thus the seed is confirmed. When the record is
@@ -280,10 +287,19 @@ aws_pool::attach_to_live_run(
         confirmation = confirmation_state::unconfirmed;
     }
 
+    // After a cancel, this client tracks the run again. Thus, rejoin()
+    // clears the detached flag, and the mirror applies records again.
     std::exception_ptr track_error;
     try
     {
-        co_await mirror_.track(std::move(seed), confirmation);
+        if (prior == prior_tracking::detached)
+        {
+            co_await mirror_.rejoin(std::move(seed), confirmation);
+        }
+        else
+        {
+            co_await mirror_.track(std::move(seed), confirmation);
+        }
     }
     catch (...)
     {
@@ -291,9 +307,14 @@ aws_pool::attach_to_live_run(
     }
     if (track_error)
     {
-        if (!tracked_before)
+        if (prior == prior_tracking::none)
         {
             co_await clean_up_failed_submit(existing_id, std::move(client));
+        }
+        else if (prior == prior_tracking::detached)
+        {
+            co_await remove_tracker_best_effort(
+                existing_id, std::move(client), "after a failed rejoin");
         }
         std::rethrow_exception(track_error);
     }
@@ -358,11 +379,39 @@ aws_pool::clean_up_failed_submit(job_id id, std::string client)
 }
 
 cppcoro::task<void>
-aws_pool::cancel(job_id)
+aws_pool::cancel(job_id id)
 {
-    // This form of the pool does not detach the client. The cancel is
-    // best-effort, thus a call that does nothing obeys the contract.
-    co_return;
+    // Step 1.
+    auto const entry{mirror_.find_entry(id)};
+    if (!entry || entry->detached)
+    {
+        co_return;
+    }
+
+    // Step 2. The job store does the last detach in one transaction. Thus,
+    // an attach that registers first makes this call keep the run. An
+    // attach that registers after it reads cancelled, and starts a new run.
+    auto const outcome{co_await jobs_.detach_tracker(
+        id, identity_.client_id(), /*cancel_if_last=*/true)};
+    switch (outcome)
+    {
+        case detach_outcome::last_run_cancelled:
+            ensure_logger("aws_pool")
+                ->info(
+                    "pool {}: the last cancel of job {} cancelled the run",
+                    name_,
+                    id);
+            break;
+        case detach_outcome::not_tracked:
+            // A different call removed the tracker entry first, or this
+            // client did not register. This client detaches all the same.
+        case detach_outcome::others_remain:
+        case detach_outcome::last_run_terminal:
+            break;
+    }
+
+    // Step 3.
+    co_await mirror_.detach(std::move(id));
 }
 
 std::optional<pool_job_status>

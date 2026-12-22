@@ -46,7 +46,10 @@ enum class detach_outcome : std::uint8_t
     // This client has no tracker entry.
     not_tracked = 0,
     // Other tracker entries remain. The store gives this outcome for each
-    // record status, also when the record is terminal.
+    // record status, also when the record is terminal. The store also
+    // gives this outcome when cancel_if_last is false and this was the
+    // last tracker entry of a run that is not terminal. Then the run
+    // continues with no tracker.
     others_remain = 1,
     // This was the last tracker entry, and the record was not terminal. The
     // same transaction wrote cancelled at the next version.
@@ -109,7 +112,8 @@ class authoritative_job_store_intf
 
     // Removes the tracker entry of client. When cancel_if_last is true, no
     // tracker entry remains, and the record is not terminal, the same
-    // conditional step writes cancelled at the next version.
+    // conditional step writes cancelled at the next version. The pool
+    // always sets cancel_if_last. When it is false, see others_remain.
     virtual cppcoro::task<detach_outcome>
     detach_tracker(job_id id, std::string client, bool cancel_if_last) = 0;
 

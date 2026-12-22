@@ -169,6 +169,26 @@ class local_status_mirror : public mutable_store_intf,
     cppcoro::task<void>
     track(versioned_job_record seed, confirmation_state confirmation);
 
+    // Does the same as track(), and also clears the detached flag of the
+    // entry. Thus, after this call, the mirror applies records for the job
+    // again, and get() gives the held status. The pool calls this member
+    // when this client attaches to a live run again after a cancel. The
+    // caller must add the tracker entry of this client before this call.
+    cppcoro::task<void>
+    rejoin(versioned_job_record seed, confirmation_state confirmation);
+
+    // Marks the entry of a tracked job as detached. This client cancelled
+    // the job. After this call:
+    // - get() gives the status cancelled when the held status is not
+    //   terminal. A held terminal status stays.
+    // - apply() gives not_tracked for the job.
+    // When the mirror does not track the job, or the entry is already
+    // detached, this member does nothing. Persists the entry when the
+    // persisted list holds the job. The memory entry becomes detached also
+    // when the persistence throws. Then this member throws the error.
+    cppcoro::task<void>
+    detach(job_id id);
+
     // Applies a record that a writer of the authoritative store wrote. The
     // mirror applies next only when it tracks the job, this client did not
     // detach from the job, and is_later_status(held, next) is true. An
@@ -263,6 +283,14 @@ class local_status_mirror : public mutable_store_intf,
     static std::optional<job_id>
     job_id_from_key(std::string const& key);
 
+    // The body of track() and rejoin(). When clear_detached is true, the
+    // entry is not detached after this call.
+    cppcoro::task<void>
+    track_entry(
+        versioned_job_record seed,
+        confirmation_state confirmation,
+        bool clear_detached);
+
     // Returns the plain record that get() gives for entry, or throws by the
     // rules of get(). The caller must hold mutex_.
     job_record
@@ -290,7 +318,8 @@ class local_status_mirror : public mutable_store_intf,
     std::chrono::seconds const staleness_window_;
     clock_intf& clock_;
 
-    // Makes track(), apply(), forget(), and load() run one at a time. Thus,
+    // Makes track(), rejoin(), detach(), apply(), forget(), and load() run
+    // one at a time. Thus,
     // the persisted values change in the same order as the entries. A
     // member that holds this lock does not hold mutex_ while it waits for
     // the persistence.

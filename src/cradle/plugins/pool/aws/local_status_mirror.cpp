@@ -219,6 +219,48 @@ cppcoro::task<void>
 local_status_mirror::track(
     versioned_job_record seed, confirmation_state confirmation)
 {
+    co_await track_entry(std::move(seed), confirmation, false);
+}
+
+cppcoro::task<void>
+local_status_mirror::rejoin(
+    versioned_job_record seed, confirmation_state confirmation)
+{
+    co_await track_entry(std::move(seed), confirmation, true);
+}
+
+cppcoro::task<void>
+local_status_mirror::detach(job_id id)
+{
+    auto write_lock{co_await write_mutex_.scoped_lock_async()};
+
+    // Change the memory entry first. The remote detach already occurred,
+    // thus this client sees the cancel also when the persistence fails.
+    persisted_entry persisted;
+    {
+        std::scoped_lock lock{mutex_};
+        auto const it{entries_.find(id)};
+        if (it == entries_.end() || it->second.detached)
+        {
+            co_return;
+        }
+        it->second.detached = true;
+        persisted.applied = it->second.applied;
+        persisted.key = it->second.applied.record.key;
+        persisted.detached = true;
+    }
+    // The lock on mutex_ is released here, because the put can resume on a
+    // different thread. The update does nothing when the persisted list
+    // does not hold the job.
+    co_await persistence_.update(std::move(persisted));
+}
+
+cppcoro::task<void>
+local_status_mirror::track_entry(
+    versioned_job_record seed,
+    confirmation_state confirmation,
+    bool clear_detached)
+{
     auto write_lock{co_await write_mutex_.scoped_lock_async()};
 
     // Make the persisted form of the entry after this call, but do not
@@ -235,7 +277,7 @@ local_status_mirror::track(
         {
             persisted.applied = it->second.applied;
         }
-        if (it != entries_.end())
+        if (it != entries_.end() && !clear_detached)
         {
             persisted.detached = it->second.detached;
         }
@@ -263,6 +305,10 @@ local_status_mirror::track(
         unconfirm(entry, staleness_reason::restarted, clock_.now());
     }
     entry.lost = false;
+    if (clear_detached)
+    {
+        entry.detached = false;
+    }
     ids_by_key_.insert_or_assign(key, id);
     untracked_.erase(id);
 }

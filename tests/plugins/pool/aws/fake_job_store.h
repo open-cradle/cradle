@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -39,7 +40,21 @@ enum class job_store_fault : std::uint8_t
 enum class job_store_method : std::uint8_t
 {
     register_tracker = 0,
-    get_record = 1
+    get_record = 1,
+    detach_tracker = 2
+};
+
+// The time at which the hook of fake_job_store::set_last_detach_hook runs,
+// relative to the R1 transaction of a last detach.
+enum class detach_race_order : std::uint8_t
+{
+    // After the read of the tracker list and the record, and before the
+    // transaction. Thus, a tracker entry that the hook adds makes the
+    // transaction fail, and the run continues.
+    before_transaction = 0,
+    // After the transaction applied. Thus, a reader that the hook starts
+    // reads cancelled.
+    after_transaction = 1
 };
 
 // An in-memory fake of the authoritative job store, for tests only. It holds
@@ -84,9 +99,23 @@ class fake_job_store : public authoritative_job_store_intf
     cppcoro::task<void>
     unregister_tracker(job_id id, std::string client) override;
 
-    // The port defines no outcome when this is the last tracker entry, the
-    // record is not terminal, and cancel_if_last is false. In that case,
-    // this fake removes the tracker entry and throws std::logic_error.
+    // Does the procedure of the AWS side, with at most detach_retry_max
+    // passes. Each pass reads the tracker list and the record, and then
+    // does one conditional step:
+    // - client has no tracker entry: not_tracked.
+    // - the record is terminal or absent: removes the entry. Gives
+    //   last_run_terminal when no entry remains, or else others_remain.
+    //   The record does not change.
+    // - client has the only entry, cancel_if_last is true, and the record
+    //   is live: the R1 transaction. It removes the entry and writes
+    //   cancelled at the next version in one step. The step fails when a
+    //   different tracker entry or a different record version occurs
+    //   after the read. Then the next pass starts.
+    // - else: removes the entry and gives others_remain. When
+    //   cancel_if_last is false and this was the last entry of a live run,
+    //   the run continues with no tracker entry.
+    // No channel gets the cancel, because the tracker list is empty after
+    // the transaction. After the last pass, throws aws_transport_error.
     cppcoro::task<detach_outcome>
     detach_tracker(
         job_id id, std::string client, bool cancel_if_last) override;
@@ -168,6 +197,21 @@ class fake_job_store : public authoritative_job_store_intf
     std::size_t
     replace_stale_run_calls() const;
 
+    std::size_t
+    detach_tracker_calls() const;
+
+    // The maximum number of passes of detach_tracker.
+    static constexpr int detach_retry_max{5};
+
+    // Test control: the next last detach that does the R1 transaction calls
+    // action one time, at the time that order gives. The store holds no
+    // lock while action runs. Thus, action can call each member of the
+    // store, for example register_tracker, or the submit of a pool on this
+    // store. An empty action removes the hook.
+    void
+    set_last_detach_hook(
+        detach_race_order order, std::function<void()> action);
+
     // Test control: the next count calls of method throw the error of
     // fault. When land_first is true, a register_tracker call adds the
     // tracker entry before it throws. A call that throws still counts as a
@@ -220,6 +264,27 @@ class fake_job_store : public authoritative_job_store_intf
         bool land_first{false};
     };
 
+    // The hook of set_last_detach_hook.
+    struct detach_hook
+    {
+        detach_race_order order{detach_race_order::before_transaction};
+        std::function<void()> action;
+    };
+
+    // Takes the hook when its order is order, or returns std::nullopt.
+    std::optional<detach_hook>
+    take_detach_hook(detach_race_order order);
+
+    // Does the R1 transaction of a last detach: when client has the only
+    // tracker entry of id, and the record has the version of read and is
+    // not terminal, removes the entry and writes cancelled at the next
+    // version. Returns false and changes nothing when a condition fails.
+    bool
+    try_last_detach_transaction(
+        job_id const& id,
+        std::string const& client,
+        versioned_job_record const& read);
+
     // Throws the error of fault.
     [[noreturn]] void
     throw_fault(job_store_fault fault) const;
@@ -258,6 +323,7 @@ class fake_job_store : public authoritative_job_store_intf
     std::vector<std::size_t> batch_sizes_;
     std::map<job_store_method, method_fault> method_faults_;
     std::size_t refusals_left_{0};
+    std::optional<detach_hook> detach_hook_;
 
     std::atomic<std::size_t> create_run_calls_{0};
     std::atomic<std::size_t> register_tracker_calls_{0};
@@ -265,6 +331,7 @@ class fake_job_store : public authoritative_job_store_intf
     std::atomic<std::size_t> get_record_calls_{0};
     std::atomic<std::size_t> get_records_calls_{0};
     std::atomic<std::size_t> unregister_tracker_calls_{0};
+    std::atomic<std::size_t> detach_tracker_calls_{0};
 };
 
 } // namespace cradle

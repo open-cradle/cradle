@@ -1,5 +1,6 @@
 #include <chrono>
 #include <cstddef>
+#include <future>
 #include <optional>
 #include <string>
 
@@ -167,6 +168,110 @@ TEST_CASE(
     REQUIRE(backend.jobs().create_run_calls() == creates);
     REQUIRE(env.dispatch().dispatch_calls() == 0);
     REQUIRE(backend.jobs().get_record_calls() == 0);
+    env.stop_sync();
+}
+
+TEST_CASE(
+    "restart during a job: a running job gives an attach and no second "
+    "execution",
+    tag)
+{
+    fake_aws_backend backend;
+    memory_mutable_store_impl durable{"durable"};
+    reset_mixed_tree_counts();
+    // The fake dispatch of the client only takes the job into the queue. Its
+    // start delay never ends in this test. A separate worker environment
+    // plays the AWS worker, which goes on while the client restarts.
+    constexpr std::chrono::hours never{1000};
+    constexpr std::chrono::hours run_duration{2};
+    auto const options{restart_options(backend, durable, never)};
+    fake_aws_pool_options worker_options;
+    worker_options.backend = &backend;
+    worker_options.client_id = "aws_worker";
+    fake_aws_pool_env worker{worker_options};
+    worker.dispatch().set_run_duration(run_duration);
+    seri_catalog worker_cat{worker.resources().get_seri_registry()};
+    std::string const large(32, 'r');
+    int const small_value{-17};
+    std::string const uuid{"aws_restart/running"};
+    auto const worker_job{make_concat_job(
+        worker_cat,
+        worker.pool(),
+        uuid,
+        make_blob(large),
+        small_value,
+        worker.options().input_size_boundary)};
+
+    job_id id;
+    {
+        fake_aws_pool_env env{options};
+        seri_catalog cat{env.resources().get_seri_registry()};
+        auto job{make_concat_job(
+            cat,
+            env.pool(),
+            uuid,
+            make_blob(large),
+            small_value,
+            env.options().input_size_boundary)};
+        REQUIRE(job.key == worker_job.key);
+        id = cppcoro::sync_wait(env.pool().submit(job.spec));
+        REQUIRE(env.dispatch().dispatch_calls() == 1);
+
+        // The worker takes the job. The client sees running, and then its
+        // process stops during the job.
+        cppcoro::sync_wait(worker.dispatch().dispatch(id, worker_job.spec));
+        REQUIRE(wait_for_condition(
+            [&] { return worker.dispatch().started_jobs() == 1; }));
+        REQUIRE(env.wait_for_status_sync());
+        auto const status{env.status_view().find_job_status(job.key)};
+        REQUIRE(status.has_value());
+        REQUIRE(status->status == job_status::running);
+        env.stop_sync();
+    }
+    auto& jobs{backend.jobs()};
+    REQUIRE(jobs.peek_record(id)->record.status == job_status::running);
+
+    // A new client process resolves the same request. The action cache has
+    // no result yet. Thus, the submit attaches to the running job.
+    fake_aws_pool_env env{options};
+    auto const status{env.status_view().find_job_status(worker_job.key)};
+    REQUIRE(status.has_value());
+    REQUIRE(status->id == id);
+    REQUIRE(status->status == job_status::running);
+    auto const registrations{jobs.register_tracker_calls()};
+    seri_catalog cat{env.resources().get_seri_registry()};
+    auto req{make_concat_request(
+        cat, options.pool_name, uuid, make_blob(large), small_value)};
+    REQUIRE(get_unique_string(*req.get_captured_id()) == worker_job.key);
+    non_caching_request_resolution_context ctx{env.resources()};
+    auto resolved{std::async(std::launch::async, [&] {
+        return to_string(cppcoro::sync_wait(resolve_request(ctx, req)));
+    })};
+    release_jobs_on_exit const release{worker.dispatch(), backend.clock()};
+    REQUIRE(wait_for_condition(
+        [&] { return jobs.register_tracker_calls() == registrations + 1; }));
+
+    // The worker ends the job. The resolve gives its result.
+    backend.clock().advance(run_duration);
+    REQUIRE(
+        resolved.wait_for(std::chrono::seconds{10})
+        == std::future_status::ready);
+    REQUIRE(resolved.get() == expected_concat(large, small_value));
+
+    // One run, one dispatch, and one execution of the provider.
+    REQUIRE(jobs.peek_id(worker_job.key) == std::optional<job_id>{id});
+    REQUIRE(jobs.record_count() == 1);
+    REQUIRE(jobs.create_run_calls() == 2);
+    REQUIRE(jobs.replace_stale_run_calls() == 0);
+    REQUIRE(jobs.trackers(id).contains(options.client_id));
+    REQUIRE(env.dispatch().dispatch_calls() == 0);
+    REQUIRE(worker.dispatch().finished_jobs() == 1);
+    REQUIRE(mixed_tree_concat_runs == 1);
+    auto const held{jobs.peek_record(id)};
+    REQUIRE(held.has_value());
+    REQUIRE(held->record.status == job_status::succeeded);
+    REQUIRE(held->version == 3);
+    REQUIRE(held->attempt == 1);
     env.stop_sync();
 }
 

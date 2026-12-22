@@ -113,6 +113,9 @@ class aws_pool : public pool_intf, public pool_job_status_view_intf
     // the tracker entry of this client and the mirror entry, as a
     // best-effort action. Then throws the error. This clean-up does not
     // occur when the mirror tracked the existing run before this call.
+    // When this client detached from the existing run before this call (a
+    // cancel), step 6 also clears the detached flag of the mirror entry.
+    // Then a failure removes only the tracker entry of this client.
     // When the dispatch throws, removes the tracker entry of this client,
     // the mirror entry, and the persisted entry, as a best-effort action.
     // Then throws the dispatch error when it is an aws_transport_error or
@@ -128,9 +131,21 @@ class aws_pool : public pool_intf, public pool_job_status_view_intf
     // different writer replaced a stale run first. TENTATIVE.
     static constexpr int max_stale_replace_retries{3};
 
-    // This form does nothing. The cancel is best-effort. It makes no remote
-    // call, thus it cannot fail with aws_credentials_expired_error. A later
-    // form that calls the job store gives that error to the caller.
+    // Detaches this client from the job. The run continues for the other
+    // clients. The steps are:
+    // 1. When the mirror does not track the job, or this client already
+    //    detached from it, do nothing. Make no remote call.
+    // 2. Remove the tracker entry of this client with detach_tracker, with
+    //    cancel_if_last set. When this was the last tracker entry and the
+    //    record was not terminal, the job store also writes cancelled in
+    //    the same transaction. Thus, only the last cancel cancels the run.
+    // 3. Mark the mirror entry as detached, and persist it. A held terminal
+    //    status stays. Otherwise, this client then sees cancelled.
+    // The cancel is best-effort: it does not stop work that is in
+    // progress. Each error of the job store goes to the caller with no
+    // change, also aws_credentials_expired_error. Then the mirror does not
+    // change. When the persistence of step 3 throws, the memory entry is
+    // detached, and this member throws the error.
     cppcoro::task<void>
     cancel(job_id id) override;
 
@@ -168,9 +183,22 @@ class aws_pool : public pool_intf, public pool_job_status_view_intf
         versioned_job_record initial,
         std::string client);
 
+    // How the mirror tracked an existing run before an attach to it.
+    enum class prior_tracking : std::uint8_t
+    {
+        // The mirror did not track the run.
+        none = 0,
+        // The mirror tracked the run, and this client did not detach.
+        active = 1,
+        // The mirror tracked the run, and this client detached from it (a
+        // cancel). The tracker entry of this client was removed.
+        detached = 2
+    };
+
     // Does step 6 of submit: seeds the mirror for the live run existing_id
     // from record. When record is std::nullopt, the seed is a queued
-    // record at version 0, as unconfirmed. On a failure, cleans up as
+    // record at version 0, as unconfirmed. When prior is detached, the
+    // entry is not detached after this call. On a failure, cleans up as
     // submit tells, and throws the error.
     cppcoro::task<void>
     attach_to_live_run(
@@ -178,7 +206,7 @@ class aws_pool : public pool_intf, public pool_job_status_view_intf
         std::optional<versioned_job_record> record,
         versioned_job_record const& initial,
         std::string client,
-        bool tracked_before);
+        prior_tracking prior);
 
     // Returns the wall-clock time for the stale-entry rule.
     std::chrono::system_clock::time_point
