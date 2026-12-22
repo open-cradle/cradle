@@ -41,13 +41,32 @@ fake_job_store::throw_if_fault() const
     {
         return;
     }
-    if (*fault == job_store_fault::credentials_expired)
+    throw_fault(*fault);
+}
+
+void
+fake_job_store::throw_fault(job_store_fault fault) const
+{
+    if (fault == job_store_fault::credentials_expired)
     {
         throw aws_credentials_expired_error{
             fmt::format("{}: injected credential expiry", name_)};
     }
     throw aws_transport_error{
         fmt::format("{}: injected transport fault", name_)};
+}
+
+std::optional<fake_job_store::method_fault>
+fake_job_store::take_method_fault(job_store_method method)
+{
+    std::scoped_lock lock{mutex_};
+    auto const it{method_faults_.find(method)};
+    if (it == method_faults_.end() || it->second.count == 0)
+    {
+        return std::nullopt;
+    }
+    --it->second.count;
+    return it->second;
 }
 
 void
@@ -113,9 +132,15 @@ fake_job_store::replace_stale_run(
     versioned_job_record initial,
     std::string client)
 {
+    ++replace_stale_run_calls_;
     throw_if_fault();
     {
         std::scoped_lock lock{mutex_};
+        if (refusals_left_ != 0)
+        {
+            --refusals_left_;
+            co_return false;
+        }
         auto const it{entries_.find(key)};
         if (it == entries_.end() || it->second.id != stale_id)
         {
@@ -130,6 +155,17 @@ fake_job_store::replace_stale_run(
 cppcoro::task<void>
 fake_job_store::register_tracker(job_id id, std::string client)
 {
+    ++register_tracker_calls_;
+    if (auto const fault{
+            take_method_fault(job_store_method::register_tracker)})
+    {
+        if (fault->land_first)
+        {
+            std::scoped_lock lock{mutex_};
+            trackers_[id].insert(client);
+        }
+        throw_fault(fault->fault);
+    }
     throw_if_fault();
     std::scoped_lock lock{mutex_};
     trackers_[id].insert(std::move(client));
@@ -197,6 +233,10 @@ cppcoro::task<std::optional<versioned_job_record>>
 fake_job_store::get_record(job_id id)
 {
     ++get_record_calls_;
+    if (auto const fault{take_method_fault(job_store_method::get_record)})
+    {
+        throw_fault(fault->fault);
+    }
     throw_if_fault();
     co_return peek_record(id);
 }
@@ -345,6 +385,104 @@ std::size_t
 fake_job_store::unregister_tracker_calls() const
 {
     return unregister_tracker_calls_;
+}
+
+std::size_t
+fake_job_store::register_tracker_calls() const
+{
+    return register_tracker_calls_;
+}
+
+std::size_t
+fake_job_store::replace_stale_run_calls() const
+{
+    return replace_stale_run_calls_;
+}
+
+void
+fake_job_store::fail_next_calls(
+    job_store_method method,
+    std::size_t count,
+    job_store_fault fault,
+    bool land_first)
+{
+    std::scoped_lock lock{mutex_};
+    method_faults_.insert_or_assign(
+        method, method_fault{count, fault, land_first});
+}
+
+void
+fake_job_store::refuse_next_replacements(std::size_t count)
+{
+    std::scoped_lock lock{mutex_};
+    refusals_left_ = count;
+}
+
+bool
+fake_job_store::set_created_at(
+    request_key const& key, std::chrono::system_clock::time_point time)
+{
+    std::scoped_lock lock{mutex_};
+    auto const it{entries_.find(key)};
+    if (it == entries_.end())
+    {
+        return false;
+    }
+    it->second.created_at = time;
+    return true;
+}
+
+bool
+fake_job_store::set_entry_state(
+    request_key const& key, inflight_entry_state state)
+{
+    std::scoped_lock lock{mutex_};
+    auto const it{entries_.find(key)};
+    if (it == entries_.end())
+    {
+        return false;
+    }
+    it->second.state = state;
+    return true;
+}
+
+bool
+fake_job_store::set_record_status(job_id const& id, job_status status)
+{
+    std::scoped_lock lock{mutex_};
+    auto const it{records_.find(id)};
+    if (it == records_.end())
+    {
+        return false;
+    }
+    it->second.record.status = status;
+    it->second.version += 1;
+    it->second.wait_reason.reset();
+    return true;
+}
+
+std::optional<inflight_entry>
+fake_job_store::peek_entry(request_key const& key) const
+{
+    std::scoped_lock lock{mutex_};
+    auto const it{entries_.find(key)};
+    if (it == entries_.end())
+    {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+std::set<std::string>
+fake_job_store::trackers(job_id const& id) const
+{
+    std::scoped_lock lock{mutex_};
+    auto const it{trackers_.find(id)};
+    if (it == trackers_.end())
+    {
+        return {};
+    }
+    return it->second;
 }
 
 } // namespace cradle

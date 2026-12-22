@@ -2,6 +2,7 @@
 #define CRADLE_TESTS_PLUGINS_POOL_AWS_FAKE_JOB_STORE_H
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -31,6 +32,14 @@ enum class job_store_fault : std::uint8_t
     transport = 0,
     // Each port method throws aws_credentials_expired_error.
     credentials_expired = 1
+};
+
+// A port method that a test can make fail with no effect on the other
+// methods.
+enum class job_store_method : std::uint8_t
+{
+    register_tracker = 0,
+    get_record = 1
 };
 
 // An in-memory fake of the authoritative job store, for tests only. It holds
@@ -153,7 +162,72 @@ class fake_job_store : public authoritative_job_store_intf
     std::size_t
     unregister_tracker_calls() const;
 
+    std::size_t
+    register_tracker_calls() const;
+
+    std::size_t
+    replace_stale_run_calls() const;
+
+    // Test control: the next count calls of method throw the error of
+    // fault. When land_first is true, a register_tracker call adds the
+    // tracker entry before it throws. A call that throws still counts as a
+    // call. These faults apply before the fault of set_fault().
+    void
+    fail_next_calls(
+        job_store_method method,
+        std::size_t count,
+        job_store_fault fault = job_store_fault::transport,
+        bool land_first = false);
+
+    // Test control: the next count replace_stale_run calls return false
+    // and change nothing, as when a different writer changed the entry
+    // first.
+    void
+    refuse_next_replacements(std::size_t count);
+
+    // Test control: sets the creation time of the in-flight entry of key.
+    // Returns false when the store holds no entry of key.
+    bool
+    set_created_at(
+        request_key const& key, std::chrono::system_clock::time_point time);
+
+    // Test control: sets the state of the in-flight entry of key. Returns
+    // false when the store holds no entry of key.
+    bool
+    set_entry_state(request_key const& key, inflight_entry_state state);
+
+    // Test control: sets the status of the record of id, at the next
+    // version, with no conditional write rule and no fan-out. Returns
+    // false when the store holds no record of id.
+    bool
+    set_record_status(job_id const& id, job_status status);
+
+    // Test control: returns the in-flight entry of key, or std::nullopt.
+    std::optional<inflight_entry>
+    peek_entry(request_key const& key) const;
+
+    // Test control: returns the tracker entries of id. The result is a set,
+    // thus each client occurs one time at most.
+    std::set<std::string>
+    trackers(job_id const& id) const;
+
  private:
+    // The armed fault of one port method.
+    struct method_fault
+    {
+        std::size_t count{0};
+        job_store_fault fault{job_store_fault::transport};
+        bool land_first{false};
+    };
+
+    // Throws the error of fault.
+    [[noreturn]] void
+    throw_fault(job_store_fault fault) const;
+
+    // Takes one armed fault of method, or returns std::nullopt.
+    std::optional<method_fault>
+    take_method_fault(job_store_method method);
+
     // Throws the injected fault, if there is one.
     void
     throw_if_fault() const;
@@ -182,8 +256,12 @@ class fake_job_store : public authoritative_job_store_intf
     std::shared_ptr<fake_channel_hub> hub_;
     std::optional<job_store_fault> fault_;
     std::vector<std::size_t> batch_sizes_;
+    std::map<job_store_method, method_fault> method_faults_;
+    std::size_t refusals_left_{0};
 
     std::atomic<std::size_t> create_run_calls_{0};
+    std::atomic<std::size_t> register_tracker_calls_{0};
+    std::atomic<std::size_t> replace_stale_run_calls_{0};
     std::atomic<std::size_t> get_record_calls_{0};
     std::atomic<std::size_t> get_records_calls_{0};
     std::atomic<std::size_t> unregister_tracker_calls_{0};

@@ -220,6 +220,16 @@ make_fake_aws_pool_config(fake_aws_pool_options const& options)
         config[aws_pool_config_keys::CREDENTIAL_PROFILE]
             = *options.credential_profile;
     }
+    if (options.record_grace_period_s)
+    {
+        config[aws_pool_config_keys::RECORD_GRACE_PERIOD_S]
+            = *options.record_grace_period_s;
+    }
+    if (options.inflight_stale_after_h)
+    {
+        config[aws_pool_config_keys::INFLIGHT_STALE_AFTER_H]
+            = *options.inflight_stale_after_h;
+    }
     return config;
 }
 

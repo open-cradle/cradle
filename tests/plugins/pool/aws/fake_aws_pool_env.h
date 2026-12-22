@@ -113,6 +113,12 @@ struct fake_aws_pool_options
     // live after its first catch-up. Thus, a later submit does not race
     // with the catch-up.
     bool wait_until_live{true};
+    // When it has a value, the config sets aws/record_grace_period_s to
+    // this value.
+    std::optional<std::size_t> record_grace_period_s;
+    // When it has a value, the config sets aws/inflight_stale_after_h to
+    // this value.
+    std::optional<std::size_t> inflight_stale_after_h;
 };
 
 // Returns a config that selects the AWS pool, with a value for each

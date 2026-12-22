@@ -172,6 +172,7 @@ fake_status_channel::receive(std::chrono::seconds max_wait)
                 {
                     auto message{std::move(queue_.front())};
                     queue_.pop_front();
+                    delivered_changes_.push_back(message.change);
                     result.push_back(message);
                     auto const receipt{message.receipt};
                     in_flight_.insert_or_assign(
@@ -384,6 +385,13 @@ fake_status_channel::delivered_count() const
 {
     std::scoped_lock lock{mutex_};
     return delivered_;
+}
+
+std::vector<versioned_job_record>
+fake_status_channel::delivered_changes() const
+{
+    std::scoped_lock lock{mutex_};
+    return delivered_changes_;
 }
 
 std::size_t

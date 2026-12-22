@@ -142,6 +142,11 @@ class fake_status_channel : public status_channel_intf
     std::size_t
     delivered_count() const;
 
+    // Test control: returns the change of each message that receive()
+    // gave, in the order of delivery.
+    std::vector<versioned_job_record>
+    delivered_changes() const;
+
     // Test control: the number of receipts that acknowledge() removed.
     std::size_t
     acknowledged_count() const;
@@ -232,6 +237,7 @@ class fake_status_channel : public status_channel_intf
     bool waiting_{false};
     std::size_t receive_calls_{0};
     std::size_t delivered_{0};
+    std::vector<versioned_job_record> delivered_changes_;
     std::size_t acknowledged_{0};
     std::size_t dropped_{0};
 

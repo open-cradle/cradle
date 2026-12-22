@@ -1,7 +1,9 @@
 #include <cradle/plugins/pool/aws/aws_pool.h>
 
+#include <chrono>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -15,6 +17,7 @@
 #include <cradle/inner/requests/generic.h>
 #include <cradle/inner/utilities/logging.h>
 #include <cradle/plugins/pool/aws/authoritative_job_store_intf.h>
+#include <cradle/plugins/pool/aws/aws_key_conventions.h>
 #include <cradle/plugins/pool/aws/aws_pool_errors.h>
 #include <cradle/plugins/pool/aws/client_identity.h>
 #include <cradle/plugins/pool/aws/job_dispatch_intf.h>
@@ -103,16 +106,42 @@ aws_pool::submit(job_spec spec)
     std::string const client{identity_.client_id()};
     auto initial{make_initial_record(id, spec.key, name_)};
 
-    auto const created{co_await jobs_.create_run(spec.key, initial, client)};
-    if (created.outcome != create_run_outcome::created)
+    // Each pass does step 2. A pass goes on to the next pass only when a
+    // different writer replaced a stale run first.
+    for (int pass{0}; pass <= max_stale_replace_retries; ++pass)
     {
-        // This form of the pool does not attach to a run that exists.
-        throw async_error{fmt::format(
-            "pool {}: a run for this request exists (job {}), and this pool "
-            "cannot attach to it",
-            name_,
-            created.id)};
+        auto created{co_await jobs_.create_run(spec.key, initial, client)};
+        if (created.outcome == create_run_outcome::created)
+        {
+            co_return co_await start_new_run(
+                std::move(initial), std::move(spec), client);
+        }
+        job_id const existing_id{created.id};
+        auto const outcome{
+            co_await attach_or_replace(std::move(created), initial, client)};
+        if (outcome == attach_outcome::attached)
+        {
+            co_return existing_id;
+        }
+        if (outcome == attach_outcome::replaced)
+        {
+            co_return co_await start_new_run(
+                std::move(initial), std::move(spec), client);
+        }
     }
+    throw aws_transport_error{fmt::format(
+        "pool {}: could not replace a stale run for request {} after {} "
+        "retries",
+        name_,
+        spec.key,
+        max_stale_replace_retries)};
+}
+
+cppcoro::task<job_id>
+aws_pool::start_new_run(
+    versioned_job_record initial, job_spec spec, std::string client)
+{
+    job_id const id{initial.record.id};
 
     // A coroutine cannot co_await in a handler. Thus, the handlers keep the
     // error, and the clean-up occurs after them.
@@ -171,11 +200,116 @@ aws_pool::submit(job_spec spec)
     std::rethrow_exception(dispatch_error);
 }
 
-cppcoro::task<void>
-aws_pool::clean_up_failed_submit(job_id id, std::string client)
+cppcoro::task<aws_pool::attach_outcome>
+aws_pool::attach_or_replace(
+    create_run_result existing,
+    versioned_job_record initial,
+    std::string client)
 {
-    // Best-effort clean-up: this client must not stay tracked for a job
-    // that did not go to the dispatch queue.
+    job_id const existing_id{existing.id};
+    // When the mirror tracked the run before this call, a failure must not
+    // remove the tracking of the earlier submit.
+    bool const tracked_before{mirror_.find_entry(existing_id).has_value()};
+
+    // Step 5: register before the read. Thus, when a last detach races
+    // with this attach, the detach fails, or the read gives cancelled.
+    std::optional<versioned_job_record> record;
+    std::exception_ptr read_error;
+    try
+    {
+        co_await jobs_.register_tracker(existing_id, client);
+        record = co_await jobs_.get_record(existing_id);
+    }
+    catch (...)
+    {
+        read_error = std::current_exception();
+    }
+    if (read_error)
+    {
+        if (!tracked_before)
+        {
+            co_await remove_tracker_best_effort(
+                existing_id, client, "after a failed attach");
+        }
+        std::rethrow_exception(read_error);
+    }
+
+    auto const verdict{classify_inflight_entry(
+        existing.entry,
+        record,
+        wall_now(),
+        settings_.record_grace_period,
+        settings_.inflight_stale_after)};
+    if (verdict == inflight_verdict::live)
+    {
+        co_await attach_to_live_run(
+            existing_id, std::move(record), initial, client, tracked_before);
+        co_return attach_outcome::attached;
+    }
+
+    // Step 7: the run is stale. This client must not stay a tracker of it.
+    co_await remove_tracker_best_effort(existing_id, client, "of a stale run");
+    auto const key{initial.record.key};
+    bool const replaced{co_await jobs_.replace_stale_run(
+        key, existing_id, std::move(initial), std::move(client))};
+    co_return replaced ? attach_outcome::replaced : attach_outcome::retry;
+}
+
+cppcoro::task<void>
+aws_pool::attach_to_live_run(
+    job_id existing_id,
+    std::optional<versioned_job_record> record,
+    versioned_job_record const& initial,
+    std::string client,
+    bool tracked_before)
+{
+    // Step 6. A present record comes from a strongly consistent read after
+    // the registration, thus the seed is confirmed. When the record is
+    // absent, the seed has version 0, thus the first record applies. The
+    // seed is unconfirmed, thus the sync component reads the record later.
+    auto confirmation{confirmation_state::confirmed};
+    versioned_job_record seed;
+    if (record)
+    {
+        seed = std::move(*record);
+    }
+    else
+    {
+        seed = make_initial_record(existing_id, initial.record.key, name_);
+        seed.version = 0;
+        confirmation = confirmation_state::unconfirmed;
+    }
+
+    std::exception_ptr track_error;
+    try
+    {
+        co_await mirror_.track(std::move(seed), confirmation);
+    }
+    catch (...)
+    {
+        track_error = std::current_exception();
+    }
+    if (track_error)
+    {
+        if (!tracked_before)
+        {
+            co_await clean_up_failed_submit(existing_id, std::move(client));
+        }
+        std::rethrow_exception(track_error);
+    }
+}
+
+std::chrono::system_clock::time_point
+aws_pool::wall_now() const
+{
+    return settings_.wall_clock ? settings_.wall_clock()
+                                : std::chrono::system_clock::now();
+}
+
+cppcoro::task<void>
+aws_pool::remove_tracker_best_effort(
+    job_id id, std::string client, char const* context)
+{
     bool unregistered{true};
     try
     {
@@ -189,11 +323,20 @@ aws_pool::clean_up_failed_submit(job_id id, std::string client)
     {
         ensure_logger("aws_pool")
             ->warn(
-                "pool {}: could not remove the tracker entry of job {} after "
-                "a failure in submit",
+                "pool {}: could not remove the tracker entry of job {} {}",
                 name_,
-                id);
+                id,
+                context);
     }
+}
+
+cppcoro::task<void>
+aws_pool::clean_up_failed_submit(job_id id, std::string client)
+{
+    // Best-effort clean-up: this client must not stay tracked for a job
+    // that did not go to the dispatch queue, or for a failed attach.
+    co_await remove_tracker_best_effort(
+        id, std::move(client), "after a failure in submit");
     bool forgotten{true};
     try
     {

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <random>
@@ -103,6 +104,73 @@ make_run(authoritative_job_store_intf& store, std::string const& client)
     return id;
 }
 
+// Case 1: concurrent create_run calls for one key give exactly one created.
+// All other calls give exists with the same id.
+void
+run_case_1(job_store_factory const& make_store)
+{
+    auto store{make_store()};
+    request_key const key{make_unique_text("key")};
+    std::size_t const callers{8};
+
+    // Each caller has its own id and its own client. All callers start at
+    // the same time.
+    std::promise<void> go;
+    std::shared_future<void> const gate{go.get_future().share()};
+    std::vector<job_id> ids;
+    std::vector<std::future<create_run_result>> results;
+    for (std::size_t i = 0; i != callers; ++i)
+    {
+        ids.push_back(make_unique_text("id"));
+    }
+    for (std::size_t i = 0; i != callers; ++i)
+    {
+        results.push_back(
+            std::async(std::launch::async, [&store, &key, &ids, gate, i] {
+                gate.wait();
+                return cppcoro::sync_wait(store->create_run(
+                    key,
+                    make_initial(ids[i], key),
+                    fmt::format("client_{}", i)));
+            }));
+    }
+    go.set_value();
+
+    std::size_t created{0};
+    std::optional<job_id> winner;
+    std::vector<create_run_result> outcomes;
+    for (auto& result : results)
+    {
+        outcomes.push_back(result.get());
+    }
+    for (auto const& outcome : outcomes)
+    {
+        if (outcome.outcome == create_run_outcome::created)
+        {
+            ++created;
+            winner = outcome.id;
+        }
+    }
+    REQUIRE(created == 1);
+    REQUIRE(winner.has_value());
+    for (auto const& outcome : outcomes)
+    {
+        REQUIRE(outcome.id == *winner);
+        REQUIRE(outcome.entry.id == *winner);
+    }
+
+    // Only the record of the winner exists.
+    for (auto const& id : ids)
+    {
+        auto const record{cppcoro::sync_wait(store->get_record(id))};
+        REQUIRE(record.has_value() == (id == *winner));
+    }
+    auto const record{cppcoro::sync_wait(store->get_record(*winner))};
+    REQUIRE(record.has_value());
+    REQUIRE(record->version == 1);
+    REQUIRE(record->record.status == job_status::queued);
+}
+
 // Case 2: create_run writes the entry, the record (version 1, attempt 1,
 // queued), and the tracker entry together.
 void
@@ -161,6 +229,115 @@ run_case_2(job_store_factory const& make_store)
     REQUIRE(exists.id == second_id);
     REQUIRE(exists.entry.id == second_id);
     REQUIRE_FALSE(cppcoro::sync_wait(store->get_record(late_id)).has_value());
+}
+
+// Case 3: replace_stale_run succeeds only when the entry still names
+// stale_id.
+void
+run_case_3(job_store_factory const& make_store)
+{
+    auto store{make_store()};
+    std::string const client{"client_a"};
+    std::string const other_client{"client_b"};
+    job_id const first_id{make_unique_text("id")};
+    request_key const key{make_unique_text("key")};
+    REQUIRE(
+        cppcoro::sync_wait(
+            store->create_run(key, make_initial(first_id, key), client))
+            .outcome
+        == create_run_outcome::created);
+
+    // The entry does not name the given id: no change.
+    job_id const wrong_id{make_unique_text("id")};
+    job_id const refused_id{make_unique_text("id")};
+    REQUIRE_FALSE(cppcoro::sync_wait(store->replace_stale_run(
+        key, wrong_id, make_initial(refused_id, key), other_client)));
+    REQUIRE_FALSE(
+        cppcoro::sync_wait(store->get_record(refused_id)).has_value());
+    job_id const probe_id{make_unique_text("id")};
+    auto const unchanged{cppcoro::sync_wait(
+        store->create_run(key, make_initial(probe_id, key), other_client))};
+    REQUIRE(unchanged.outcome == create_run_outcome::exists);
+    REQUIRE(unchanged.id == first_id);
+
+    // The entry names the given id: the new run replaces it, as create_run
+    // makes a run.
+    job_id const second_id{make_unique_text("id")};
+    REQUIRE(cppcoro::sync_wait(store->replace_stale_run(
+        key, first_id, make_initial(second_id, key), other_client)));
+    auto const replaced{cppcoro::sync_wait(
+        store->create_run(key, make_initial(probe_id, key), client))};
+    REQUIRE(replaced.outcome == create_run_outcome::exists);
+    REQUIRE(replaced.id == second_id);
+    REQUIRE(replaced.entry.id == second_id);
+    REQUIRE(replaced.entry.state == inflight_entry_state::open);
+    auto const record{cppcoro::sync_wait(store->get_record(second_id))};
+    REQUIRE(record.has_value());
+    REQUIRE(record->record.key == key);
+    REQUIRE(record->record.status == job_status::queued);
+    REQUIRE(record->version == 1);
+    REQUIRE(record->attempt == 1);
+
+    // A second replacement of the first id fails, because the entry names
+    // the second id now.
+    job_id const late_id{make_unique_text("id")};
+    REQUIRE_FALSE(cppcoro::sync_wait(store->replace_stale_run(
+        key, first_id, make_initial(late_id, key), client)));
+    REQUIRE_FALSE(cppcoro::sync_wait(store->get_record(late_id)).has_value());
+
+    // Only the replacing client tracks the new run.
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(second_id, client, true))
+        == detach_outcome::not_tracked);
+    REQUIRE(
+        cppcoro::sync_wait(
+            store->detach_tracker(second_id, other_client, true))
+        == detach_outcome::last_run_cancelled);
+}
+
+// Case 4: register_tracker and unregister_tracker are idempotent.
+void
+run_case_4(job_store_factory const& make_store)
+{
+    auto store{make_store()};
+    std::string const client{"client_a"};
+    std::string const other_client{"client_b"};
+    job_id const id{make_run(*store, client)};
+
+    // Two registrations of one client give one tracker entry.
+    cppcoro::sync_wait(store->register_tracker(id, other_client));
+    cppcoro::sync_wait(store->register_tracker(id, other_client));
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(id, other_client, true))
+        == detach_outcome::others_remain);
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(id, other_client, true))
+        == detach_outcome::not_tracked);
+
+    // A registration of a client that tracks the job already adds no
+    // entry.
+    cppcoro::sync_wait(store->register_tracker(id, client));
+
+    // Two removals of one client do not fail. A removal of a client with
+    // no entry does not fail.
+    cppcoro::sync_wait(store->register_tracker(id, other_client));
+    cppcoro::sync_wait(store->unregister_tracker(id, other_client));
+    cppcoro::sync_wait(store->unregister_tracker(id, other_client));
+    cppcoro::sync_wait(store->unregister_tracker(id, "client_c"));
+
+    // No registration or removal wrote the record.
+    auto const record{cppcoro::sync_wait(store->get_record(id))};
+    REQUIRE(record.has_value());
+    REQUIRE(record->version == 1);
+    REQUIRE(record->record.status == job_status::queued);
+
+    // Only client is a tracker now, with one entry.
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(id, other_client, true))
+        == detach_outcome::not_tracked);
+    REQUIRE(
+        cppcoro::sync_wait(store->detach_tracker(id, client, true))
+        == detach_outcome::last_run_cancelled);
 }
 
 // Case 7: get_record after a write returns that write. get_records keeps the
@@ -326,10 +503,29 @@ register_job_store_contract_cases(
     register_case(
         make_case_name(
             prefix,
+            "case 1: concurrent create_run calls give exactly one created"),
+        prefix,
+        [make_store] { run_case_1(make_store); });
+    register_case(
+        make_case_name(
+            prefix,
             "case 2: create_run writes the entry, the record, and the "
             "tracker entry"),
         prefix,
         [make_store] { run_case_2(make_store); });
+    register_case(
+        make_case_name(
+            prefix,
+            "case 3: replace_stale_run succeeds only on the named run"),
+        prefix,
+        [make_store] { run_case_3(make_store); });
+    register_case(
+        make_case_name(
+            prefix,
+            "case 4: register_tracker and unregister_tracker are "
+            "idempotent"),
+        prefix,
+        [make_store] { run_case_4(make_store); });
     register_case(
         make_case_name(
             prefix,

@@ -17,8 +17,8 @@ namespace cradle {
 // If a case fails only on the AWS realization, the fake hides a real
 // behavior. Then the fake must change together with the case.
 //
-// This header has the cases 2, 7, and 8 of the AWS-side design (section
-// 9.4). The other cases come with the increments that need them.
+// This header has the cases 1, 2, 3, 4, 7, and 8 of the AWS-side design
+// (section 9.4). The other cases come with the increments that need them.
 
 // Makes a new, empty store for one case.
 using job_store_factory
@@ -38,8 +38,9 @@ using job_store_fault_injector = std::function<void(
     authoritative_job_store_intf& store,
     std::optional<contract_store_fault> fault)>;
 
-// Registers the contract cases 2 and 7 as Catch2 test cases. Each test case
-// name starts with "job store contract (" + prefix + ")". The tags are
+// Registers the contract cases 1, 2, 3, 4, and 7 as Catch2 test cases.
+// Each test case name starts with "job store contract (" + prefix + ")".
+// The tags are
 // "[plugins][pool][aws][contract]" and "[" + prefix + "]". Call this
 // function before the test session starts, for example from the constructor
 // of a static object.
@@ -47,7 +48,8 @@ void
 register_job_store_contract_cases(
     std::string const& prefix, job_store_factory make_store);
 
-// Registers the contract cases 2, 7, and 8. Case 8 uses inject_fault.
+// Registers the contract cases 1, 2, 3, 4, 7, and 8. Case 8 uses
+// inject_fault.
 void
 register_job_store_contract_cases(
     std::string const& prefix,
