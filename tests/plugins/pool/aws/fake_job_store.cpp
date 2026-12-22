@@ -205,6 +205,10 @@ cppcoro::task<std::vector<snapshot_item>>
 fake_job_store::get_records(std::vector<job_id> ids)
 {
     ++get_records_calls_;
+    {
+        std::scoped_lock lock{mutex_};
+        batch_sizes_.push_back(ids.size());
+    }
     throw_if_fault();
     std::vector<snapshot_item> items;
     items.reserve(ids.size());
@@ -264,6 +268,20 @@ fake_job_store::write_status(versioned_job_record next)
         fan_out_locked(next);
     }
     co_return true;
+}
+
+bool
+fake_job_store::expire_record(job_id const& id)
+{
+    std::scoped_lock lock{mutex_};
+    return records_.erase(id) != 0;
+}
+
+std::vector<std::size_t>
+fake_job_store::get_records_batch_sizes() const
+{
+    std::scoped_lock lock{mutex_};
+    return batch_sizes_;
 }
 
 std::optional<versioned_job_record>

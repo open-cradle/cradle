@@ -103,6 +103,9 @@ struct counting_factories
               };
         // The clock is not counted. It gives the time of the test clock.
         counting.make_clock = fakes.make_clock;
+        // The settings change is not counted. It sets a catch-up receive
+        // wait of 0 s, because the test clock does not move by itself.
+        counting.adjust_sync_settings = fakes.adjust_sync_settings;
         return counting;
     }
 };
@@ -163,6 +166,10 @@ submit_one_job(
     made.make_dispatch = fakes.make_dispatch;
     register_aws_pool_from_config(resources, std::move(made));
     pool_intf& pool{resources.pool()};
+    // Submit only after the first catch-up, thus the catch-up does not
+    // read the new job.
+    REQUIRE(
+        wait_for_sync_state(*find_aws_status_sync(pool), sync_state::live));
     seri_catalog cat{resources.get_seri_registry()};
     auto job{make_concat_job(
         cat,
@@ -235,9 +242,11 @@ TEST_CASE("aws pool registration builds the pool on the factories", tag)
 
     // The pool has a status sync component, which runs. The pool stops it
     // before it is destroyed. This test stops it first.
+    // The start returns in the loading state. The component then does a
+    // catch-up and goes to live.
     auto* const sync{find_aws_status_sync(pool)};
     REQUIRE(sync != nullptr);
-    REQUIRE(sync->state() == sync_state::live);
+    REQUIRE(wait_for_sync_state(*sync, sync_state::live));
     cppcoro::sync_wait(sync->shutdown());
     REQUIRE(sync->state() == sync_state::stopped);
 }
@@ -420,7 +429,9 @@ TEST_CASE("aws pool registration persists to the named mirror store", tag)
     job_id const id{
         submit_one_job(resources, clock, "aws_registration/named")};
 
-    auto const keys{named_faults->put_keys()};
+    // The catch-up also puts the channel state. This test examines only
+    // the entry and the index.
+    auto const keys{without_channel_key(named_faults->put_keys(), pool_name)};
     REQUIRE(keys.size() >= 2);
     REQUIRE(keys[0] == tracked_job_entry_key(pool_name, id));
     REQUIRE(keys[1] == tracked_job_index_key(pool_name, 0));
@@ -445,7 +456,7 @@ TEST_CASE("aws pool registration: no aws/mirror_store uses the default", tag)
     job_id const id{
         submit_one_job(resources, clock, "aws_registration/default")};
 
-    auto const keys{faults->put_keys()};
+    auto const keys{without_channel_key(faults->put_keys(), pool_name)};
     REQUIRE(keys.size() >= 2);
     REQUIRE(keys[0] == tracked_job_entry_key(pool_name, id));
     REQUIRE(keys[1] == tracked_job_index_key(pool_name, 0));

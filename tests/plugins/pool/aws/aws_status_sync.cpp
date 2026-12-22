@@ -13,6 +13,7 @@
 
 #include <cradle/inner/pool/job_record.h>
 #include <cradle/inner/pool/pool_job_status_view.h>
+#include <cradle/inner/storage/memory_ac.h>
 #include <cradle/plugins/pool/aws/aws_pool_errors.h>
 #include <cradle/plugins/pool/aws/local_status_mirror.h>
 #include <cradle/plugins/pool/aws/versioned_job_record.h>
@@ -34,12 +35,15 @@ std::string const client{"client_a"};
 constexpr std::chrono::seconds window{300};
 
 // Returns the settings of the sync component of these tests: the default
-// values, with the staleness window of the mirror.
+// values, with the staleness window of the mirror, and a catch-up receive
+// wait of 0 s. The test clock moves only when a test moves it, thus a
+// catch-up receive must not wait on the clock.
 status_sync_settings
 make_settings()
 {
     status_sync_settings settings;
     settings.staleness_window = window;
+    settings.catch_up_receive_wait = std::chrono::seconds{0};
     return settings;
 }
 
@@ -82,11 +86,19 @@ struct sync_fixture
         std::make_shared<fake_channel_hub>(clock)};
     fake_job_store jobs{"sync_jobs"};
     fake_status_channel& channel{hub->channel_for(client)};
+    memory_ac_impl ac{"sync_ac"};
     local_status_mirror mirror{"sync_mirror", jobs, window, clock_ref};
     status_sync sync;
 
     explicit sync_fixture(status_sync_settings settings = make_settings())
-        : sync{mirror, channel, jobs, clock_ref, settings}
+        : sync{
+            mirror,
+            channel,
+            jobs,
+            ac,
+            mirror.persistence(),
+            clock_ref,
+            settings}
     {
         jobs.set_hub(hub);
     }
@@ -103,12 +115,15 @@ struct sync_fixture
     operator=(sync_fixture const&)
         = delete;
 
-    // Starts the sync component, and waits until its first receive waits.
+    // Starts the sync component, and waits until its first live receive
+    // waits. The start returns in the loading state. The component then
+    // does a catch-up, and goes to live.
     void
     start()
     {
         sync.start();
-        REQUIRE(sync.state() == sync_state::live);
+        REQUIRE(sync.state() != sync_state::stopped);
+        REQUIRE(wait_for_sync_state(sync, sync_state::live));
         REQUIRE(channel.wait_for_idle_receive() != 0);
     }
 
@@ -239,6 +254,24 @@ TEST_CASE("status sync: a receive_wait outside 1 to 20 s throws", tag)
     REQUIRE_THROWS_AS(
         status_sync(mirror, channel, jobs, clock_ref, settings),
         std::invalid_argument);
+
+    // A catch-up receive wait outside 0 to 20 s throws.
+    settings.retry_backoff_cap = std::chrono::seconds{60};
+    for (int const seconds : {-1, 21})
+    {
+        INFO("catch_up_receive_wait " << seconds << " s");
+        settings.catch_up_receive_wait = std::chrono::seconds{seconds};
+        REQUIRE_THROWS_AS(
+            status_sync(mirror, channel, jobs, clock_ref, settings),
+            std::invalid_argument);
+    }
+    for (int const seconds : {0, 20})
+    {
+        INFO("catch_up_receive_wait " << seconds << " s");
+        settings.catch_up_receive_wait = std::chrono::seconds{seconds};
+        status_sync sync{mirror, channel, jobs, clock_ref, settings};
+        REQUIRE(sync.settings().catch_up_receive_wait.count() == seconds);
+    }
 }
 
 TEST_CASE("status sync: start and shutdown change the state", tag)
@@ -254,7 +287,7 @@ TEST_CASE("status sync: start and shutdown change the state", tag)
     f.start();
     REQUIRE(f.channel.receive_calls() >= 1);
 
-    // A second start does nothing.
+    // A second start does nothing: the component stays live.
     f.sync.start();
     REQUIRE(f.sync.state() == sync_state::live);
 
@@ -526,8 +559,10 @@ TEST_CASE(
     f.start_job("job-c");
     f.wait_idle();
 
+    // Expired credentials put the component in degraded at once. Inside
+    // the staleness window, the entries stay readable.
     f.channel.expire_credentials();
-    f.wait_for_state(sync_state::disconnected);
+    f.wait_for_state(sync_state::degraded);
     require_status(
         f,
         "job-c",

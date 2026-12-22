@@ -28,6 +28,65 @@ class pool_job_status_view_intf;
 class status_sync;
 struct aws_pool_factories;
 
+// The AWS side of the fakes and the test clock, for more than one
+// environment in sequence. It holds the hub of the status channels, the
+// fake job store, the CAS, and the action cache. Thus, a restart test can
+// destroy an environment and make a new one on the same AWS side: the
+// records, the channel messages, and the results stay. Each environment
+// makes its own fake dispatch on these objects.
+//
+// The caller must keep the backend valid for the life of each environment
+// that uses it.
+class fake_aws_backend
+{
+ public:
+    fake_aws_backend();
+    ~fake_aws_backend();
+
+    fake_aws_backend(fake_aws_backend const&) = delete;
+    fake_aws_backend&
+    operator=(fake_aws_backend const&)
+        = delete;
+
+    test_clock&
+    clock()
+    {
+        return clock_;
+    }
+
+    std::shared_ptr<fake_channel_hub> const&
+    hub() const
+    {
+        return hub_;
+    }
+
+    fake_job_store&
+    jobs()
+    {
+        return *jobs_;
+    }
+
+    cas_intf&
+    cas()
+    {
+        return *cas_;
+    }
+
+    ac_intf&
+    ac()
+    {
+        return *ac_;
+    }
+
+ private:
+    // The clock must outlive the hub, thus it comes first.
+    test_clock clock_;
+    std::shared_ptr<fake_channel_hub> hub_;
+    std::unique_ptr<fake_job_store> jobs_;
+    std::unique_ptr<cas_intf> cas_;
+    std::unique_ptr<ac_intf> ac_;
+};
+
 // The options of a fake-based AWS pool.
 struct fake_aws_pool_options
 {
@@ -45,6 +104,15 @@ struct fake_aws_pool_options
     // When it has a value, the config selects the credential source
     // "profile" with this profile name.
     std::optional<std::string> credential_profile;
+    // When not null, the environment uses the clock, the hub, the job
+    // store, the CAS, and the action cache of this backend, and does not
+    // make its own. The caller must keep the backend valid for the life of
+    // the environment.
+    fake_aws_backend* backend{nullptr};
+    // When true, the constructor waits until the status sync component is
+    // live after its first catch-up. Thus, a later submit does not race
+    // with the catch-up.
+    bool wait_until_live{true};
 };
 
 // Returns a config that selects the AWS pool, with a value for each
@@ -65,6 +133,15 @@ make_fake_aws_pool_config(fake_aws_pool_options const& options);
 // the channel of the hub. Thus, status reaches the local status mirror
 // only through the channel and the status sync component. The caller must
 // keep clock valid for the life of the pool.
+//
+// The factories also set the catch-up receive wait of the status sync
+// component to 0 s, because the test clock moves only when a test moves
+// it.
+//
+// When backend is not null, the factories do not make a new CAS, action
+// cache, job store, or hub. They give handles to the objects of backend.
+// Then *jobs refers to the fake job store of backend. The fake dispatch is
+// always new.
 aws_pool_factories
 make_fake_aws_pool_factories(
     inner_resources& resources,
@@ -73,7 +150,8 @@ make_fake_aws_pool_factories(
     cas_intf** cas,
     ac_intf** ac,
     fake_job_store** jobs,
-    fake_dispatch** dispatch);
+    fake_dispatch** dispatch,
+    fake_aws_backend* backend = nullptr);
 
 // An AWS pool on the fakes, built through the real registration dispatcher
 // register_aws_pool_from_config and its factory seam. The fake job store
@@ -100,10 +178,11 @@ class fake_aws_pool_env
         return options_;
     }
 
+    // The clock of the backend, or else the own clock.
     test_clock&
     clock()
     {
-        return clock_;
+        return *clock_;
     }
 
     inner_resources&
@@ -176,6 +255,11 @@ class fake_aws_pool_env
     bool
     wait_for_status_sync();
 
+    // Blocks until the status sync component is live. Returns false when
+    // the real-time limit ends first.
+    bool
+    wait_for_live();
+
     // Stops the status sync component through shutdown(). Does nothing
     // when the component is stopped already.
     void
@@ -184,7 +268,8 @@ class fake_aws_pool_env
  private:
     fake_aws_pool_options options_;
     // The clock must outlive the fake dispatch, thus it comes first.
-    test_clock clock_;
+    test_clock own_clock_;
+    test_clock* clock_{&own_clock_};
     std::unique_ptr<inner_resources> resources_;
     cas_intf* cas_{nullptr};
     ac_intf* ac_{nullptr};

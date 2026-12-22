@@ -110,6 +110,18 @@ class fake_job_store : public authoritative_job_store_intf
     cppcoro::task<bool>
     write_status(versioned_job_record next);
 
+    // Test control: removes the record of id, as the expiry of a record on
+    // the AWS side does. The in-flight entry and the tracker entries stay.
+    // No message goes to a channel. Returns false when the store holds no
+    // record of id. A fault does not apply to this member.
+    bool
+    expire_record(job_id const& id);
+
+    // Test control: returns the number of ids of each get_records call, in
+    // call order. The list includes the calls that threw.
+    std::vector<std::size_t>
+    get_records_batch_sizes() const;
+
     // Test control: returns the held record of id, or std::nullopt. This
     // member does not count as a get_record call.
     std::optional<versioned_job_record>
@@ -169,6 +181,7 @@ class fake_job_store : public authoritative_job_store_intf
     std::map<job_id, std::set<std::string>> trackers_;
     std::shared_ptr<fake_channel_hub> hub_;
     std::optional<job_store_fault> fault_;
+    std::vector<std::size_t> batch_sizes_;
 
     std::atomic<std::size_t> create_run_calls_{0};
     std::atomic<std::size_t> get_record_calls_{0};

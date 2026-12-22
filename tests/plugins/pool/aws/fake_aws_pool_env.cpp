@@ -21,12 +21,176 @@
 #include <cradle/plugins/pool/aws/pool_registration.h>
 #include <cradle/plugins/pool/aws/status_sync.h>
 
+#include "aws_pool_test_helpers.h"
 #include "fake_dispatch.h"
 #include "fake_job_store.h"
 #include "fake_status_channel.h"
 #include "fault_injecting_mutable_store.h"
 
 namespace cradle {
+
+namespace {
+
+// A CAS handle that forwards each call to a CAS of a backend.
+class forwarding_cas : public cas_intf
+{
+ public:
+    explicit forwarding_cas(cas_intf& inner) : inner_{inner}
+    {
+    }
+
+    std::string const&
+    name() const override
+    {
+        return inner_.name();
+    }
+
+    cppcoro::task<void>
+    put(digest key, blob content) override
+    {
+        return inner_.put(std::move(key), std::move(content));
+    }
+
+    cppcoro::task<std::optional<blob>>
+    get(digest key) override
+    {
+        return inner_.get(std::move(key));
+    }
+
+    cppcoro::task<bool>
+    exists(digest key) override
+    {
+        return inner_.exists(std::move(key));
+    }
+
+ private:
+    cas_intf& inner_;
+};
+
+// An action cache handle that forwards each call to the action cache of a
+// backend.
+class forwarding_ac : public ac_intf
+{
+ public:
+    explicit forwarding_ac(ac_intf& inner) : inner_{inner}
+    {
+    }
+
+    std::string const&
+    name() const override
+    {
+        return inner_.name();
+    }
+
+    cppcoro::task<void>
+    put(request_key key, digest value) override
+    {
+        return inner_.put(std::move(key), std::move(value));
+    }
+
+    cppcoro::task<std::optional<digest>>
+    get(request_key key) override
+    {
+        return inner_.get(std::move(key));
+    }
+
+    cppcoro::task<bool>
+    exists(request_key key) override
+    {
+        return inner_.exists(std::move(key));
+    }
+
+ private:
+    ac_intf& inner_;
+};
+
+// A job store handle that forwards each call to the job store of a
+// backend.
+class forwarding_job_store : public authoritative_job_store_intf
+{
+ public:
+    explicit forwarding_job_store(authoritative_job_store_intf& inner)
+        : inner_{inner}
+    {
+    }
+
+    std::string const&
+    name() const override
+    {
+        return inner_.name();
+    }
+
+    cppcoro::task<create_run_result>
+    create_run(
+        request_key key,
+        versioned_job_record initial,
+        std::string client) override
+    {
+        return inner_.create_run(
+            std::move(key), std::move(initial), std::move(client));
+    }
+
+    cppcoro::task<bool>
+    replace_stale_run(
+        request_key key,
+        job_id stale_id,
+        versioned_job_record initial,
+        std::string client) override
+    {
+        return inner_.replace_stale_run(
+            std::move(key),
+            std::move(stale_id),
+            std::move(initial),
+            std::move(client));
+    }
+
+    cppcoro::task<void>
+    register_tracker(job_id id, std::string client) override
+    {
+        return inner_.register_tracker(std::move(id), std::move(client));
+    }
+
+    cppcoro::task<void>
+    unregister_tracker(job_id id, std::string client) override
+    {
+        return inner_.unregister_tracker(std::move(id), std::move(client));
+    }
+
+    cppcoro::task<detach_outcome>
+    detach_tracker(job_id id, std::string client, bool cancel_if_last) override
+    {
+        return inner_.detach_tracker(
+            std::move(id), std::move(client), cancel_if_last);
+    }
+
+    cppcoro::task<std::optional<versioned_job_record>>
+    get_record(job_id id) override
+    {
+        return inner_.get_record(std::move(id));
+    }
+
+    cppcoro::task<std::vector<snapshot_item>>
+    get_records(std::vector<job_id> ids) override
+    {
+        return inner_.get_records(std::move(ids));
+    }
+
+ private:
+    authoritative_job_store_intf& inner_;
+};
+
+} // namespace
+
+fake_aws_backend::fake_aws_backend()
+    : hub_{std::make_shared<fake_channel_hub>(clock_, "fake-status-")},
+      jobs_{std::make_unique<fake_job_store>("backend/jobs")},
+      cas_{make_memory_cas("backend/cas")},
+      ac_{make_memory_ac("backend/ac")}
+{
+    jobs_->set_hub(hub_);
+}
+
+fake_aws_backend::~fake_aws_backend() = default;
 
 service_config_map
 make_fake_aws_pool_config(fake_aws_pool_options const& options)
@@ -67,29 +231,55 @@ make_fake_aws_pool_factories(
     cas_intf** cas,
     ac_intf** ac,
     fake_job_store** jobs,
-    fake_dispatch** dispatch)
+    fake_dispatch** dispatch,
+    fake_aws_backend* backend)
 {
     // The hub uses the prefix of make_fake_aws_pool_config.
-    auto hub{std::make_shared<fake_channel_hub>(clock, "fake-status-")};
+    auto hub{
+        backend != nullptr
+            ? backend->hub()
+            : std::make_shared<fake_channel_hub>(clock, "fake-status-")};
     aws_pool_factories factories;
-    factories.make_cas = [cas](remote_storage_config config) {
-        auto store{make_memory_cas(config.store_name)};
+    factories.make_cas = [cas, backend](remote_storage_config config) {
+        std::unique_ptr<cas_intf> store;
+        if (backend != nullptr)
+        {
+            store = std::make_unique<forwarding_cas>(backend->cas());
+        }
+        else
+        {
+            store = make_memory_cas(config.store_name);
+        }
         *cas = store.get();
         return store;
     };
-    factories.make_ac = [ac](remote_storage_config config) {
-        auto store{make_memory_ac(config.store_name)};
+    factories.make_ac = [ac, backend](remote_storage_config config) {
+        std::unique_ptr<ac_intf> store;
+        if (backend != nullptr)
+        {
+            store = std::make_unique<forwarding_ac>(backend->ac());
+        }
+        else
+        {
+            store = make_memory_ac(config.store_name);
+        }
         *ac = store.get();
         return store;
     };
-    factories.make_job_store
-        = [jobs, hub](remote_storage_config config, aws_job_store_settings) {
-              auto store{std::make_unique<fake_job_store>(config.store_name)};
-              store->set_hub(hub);
-              *jobs = store.get();
-              return std::unique_ptr<authoritative_job_store_intf>{
-                  std::move(store)};
-          };
+    factories.make_job_store = [jobs, hub, backend](
+                                   remote_storage_config config,
+                                   aws_job_store_settings) {
+        if (backend != nullptr)
+        {
+            *jobs = &backend->jobs();
+            return std::unique_ptr<authoritative_job_store_intf>{
+                std::make_unique<forwarding_job_store>(backend->jobs())};
+        }
+        auto store{std::make_unique<fake_job_store>(config.store_name)};
+        store->set_hub(hub);
+        *jobs = store.get();
+        return std::unique_ptr<authoritative_job_store_intf>{std::move(store)};
+    };
     factories.make_status_channel
         = [hub](remote_storage_config, std::string channel_name) {
               return hub->open_channel(channel_name);
@@ -114,6 +304,11 @@ make_fake_aws_pool_factories(
               return std::unique_ptr<job_dispatch_intf>{std::move(fake)};
           };
     factories.make_clock = [&clock] { return make_test_clock_ref(clock); };
+    // The test clock moves only when a test moves it. Thus, a catch-up
+    // receive must not wait on the clock.
+    factories.adjust_sync_settings = [](status_sync_settings& settings) {
+        settings.catch_up_receive_wait = std::chrono::seconds{0};
+    };
     return factories;
 }
 
@@ -122,6 +317,10 @@ fake_aws_pool_env::fake_aws_pool_env(fake_aws_pool_options options)
       resources_{std::make_unique<inner_resources>(
           service_config{make_fake_aws_pool_config(options_)})}
 {
+    if (options_.backend != nullptr)
+    {
+        clock_ = &options_.backend->clock();
+    }
     if (options_.mirror_durable != nullptr)
     {
         auto faults{std::make_unique<fault_injecting_mutable_store>(
@@ -133,18 +332,24 @@ fake_aws_pool_env::fake_aws_pool_env(fake_aws_pool_options options)
         *resources_,
         make_fake_aws_pool_factories(
             *resources_,
-            clock_,
+            *clock_,
             options_.start_delay,
             &cas_,
             &ac_,
             &jobs_,
-            &dispatch_));
+            &dispatch_,
+            options_.backend));
     mirror_ = &dynamic_cast<local_status_mirror&>(
         resources_->pool(options_.pool_name).mutable_store());
     sync_ = find_aws_status_sync(resources_->pool(options_.pool_name));
     if (sync_ == nullptr)
     {
         throw std::logic_error{"the AWS pool has no status sync component"};
+    }
+    if (options_.wait_until_live && !wait_for_live())
+    {
+        throw std::logic_error{
+            "the status sync component did not become live"};
     }
 }
 
@@ -195,6 +400,12 @@ bool
 fake_aws_pool_env::wait_for_status_sync()
 {
     return channel().wait_for_idle_receive() != 0;
+}
+
+bool
+fake_aws_pool_env::wait_for_live()
+{
+    return wait_for_sync_state(*sync_, sync_state::live);
 }
 
 pool_intf&

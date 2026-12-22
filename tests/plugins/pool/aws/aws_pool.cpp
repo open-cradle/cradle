@@ -31,6 +31,7 @@
 #include <cradle/inner/storage/memory_mutable_store.h>
 #include <cradle/plugins/pool/aws/aws_pool_errors.h>
 #include <cradle/plugins/pool/aws/local_status_mirror.h>
+#include <cradle/plugins/pool/aws/status_sync.h>
 #include <cradle/plugins/pool/aws/tracked_job_store.h>
 #include <cradle/plugins/pool/aws/versioned_job_record.h>
 
@@ -82,6 +83,10 @@ TEST_CASE("aws_pool contract: submit returns an id and the job ends", tag)
         make_blob(std::string(32, 'a')),
         5,
         env.options().input_size_boundary)};
+    // The first catch-up of the status sync component can read a snapshot.
+    // The environment waits until the component is live, thus this count
+    // does not change after this point because of the catch-up.
+    auto const catch_up_reads{env.jobs().get_records_calls()};
 
     job_id const id{cppcoro::sync_wait(env.pool().submit(job.spec))};
 
@@ -113,7 +118,7 @@ TEST_CASE("aws_pool contract: submit returns an id and the job ends", tag)
 
     // The polls read only the mirror.
     REQUIRE(env.jobs().get_record_calls() == 0);
-    REQUIRE(env.jobs().get_records_calls() == 0);
+    REQUIRE(env.jobs().get_records_calls() == catch_up_reads);
 }
 
 TEST_CASE("aws_pool contract: cancel returns with no error", tag)
@@ -339,7 +344,10 @@ TEST_CASE("aws_pool persistence: submit persists the entry and the index", tag)
     job_id const id{cppcoro::sync_wait(env.pool().submit(job.spec))};
 
     // When submit returns, the entry and then the index are in the store.
-    auto const keys{env.mirror_faults().put_keys()};
+    // The catch-up of the status sync component also puts the channel
+    // state. This test examines only the entry and the index.
+    auto const keys{
+        without_channel_key(env.mirror_faults().put_keys(), pool_name)};
     REQUIRE(keys.size() >= 2);
     REQUIRE(keys[0] == tracked_job_entry_key(pool_name, id));
     REQUIRE(keys[1] == tracked_job_index_key(pool_name, 0));
@@ -429,7 +437,7 @@ TEST_CASE("aws_pool persistence: a dispatch failure unlists the job", tag)
     auto const id{env.jobs().peek_id(job.key)};
     REQUIRE(id.has_value());
     REQUIRE(
-        env.mirror_faults().put_keys()
+        without_channel_key(env.mirror_faults().put_keys(), pool_name)
         == std::vector<std::string>{
             tracked_job_entry_key(pool_name, *id),
             tracked_job_index_key(pool_name, 0),
@@ -441,11 +449,15 @@ TEST_CASE("aws_pool persistence: a dispatch failure unlists the job", tag)
 
 TEST_CASE("aws_pool persistence: a restart gives back the tracked job", tag)
 {
+    // The second pool uses the same durable store and the same AWS side.
+    fake_aws_backend backend;
     memory_mutable_store_impl durable{"durable"};
+    auto options{durable_options(durable)};
+    options.backend = &backend;
     job_id id;
     request_key key;
     {
-        fake_aws_pool_env env{durable_options(durable)};
+        fake_aws_pool_env env{options};
         seri_catalog cat{env.resources().get_seri_registry()};
         auto job{make_concat_job(
             cat,
@@ -461,27 +473,28 @@ TEST_CASE("aws_pool persistence: a restart gives back the tracked job", tag)
         REQUIRE(seeded->confidence == status_confidence::confirmed);
     }
 
-    // A new pool on the same durable store. The pool does not load the
-    // state yet, thus the test calls load() on the mirror. The sync
-    // component stops first, thus no receive confirms the entry.
-    fake_aws_pool_env env{durable_options(durable)};
-    env.stop_sync();
-    REQUIRE_FALSE(env.status_view().find_job_status(key).has_value());
-    auto const state{cppcoro::sync_wait(env.mirror().load())};
-    REQUIRE(state.entries.size() == 1);
-    REQUIRE(state.entries[0].applied.record.id == id);
-    REQUIRE(state.unreadable.empty());
+    // A new pool. The start of its status sync component loads the
+    // persisted state, and then does a catch-up. The environment waits
+    // until the component is live.
+    auto const reads_before{backend.jobs().get_records_calls()};
+    fake_aws_pool_env env{options};
+    REQUIRE(env.sync().state() == sync_state::live);
 
     auto const status{env.status_view().find_job_status(key)};
     REQUIRE(status.has_value());
     REQUIRE(status->id == id);
     REQUIRE(status->status == job_status::queued);
-    REQUIRE(status->confidence == status_confidence::possibly_stale);
-    REQUIRE(status->reason == staleness_reason::restarted);
+    REQUIRE(status->confidence == status_confidence::confirmed);
+    REQUIRE(status->reason == staleness_reason::none);
     auto const bytes{cppcoro::sync_wait(env.mirror().get(job_record_key(id)))};
     REQUIRE(bytes.has_value());
     REQUIRE(deserialize_job_record(*bytes).status == job_status::queued);
-    REQUIRE(env.jobs().get_record_calls() == 0);
+
+    // The channel generation did not change, and the time since the last
+    // confirmation is short. Thus, the catch-up used the buffered path,
+    // and read no snapshot.
+    REQUIRE(backend.jobs().get_records_calls() == reads_before);
+    REQUIRE(backend.jobs().get_record_calls() == 0);
 }
 
 TEST_CASE("aws_pool persistence: no credential setting is persisted", tag)

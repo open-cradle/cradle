@@ -85,8 +85,8 @@ read_nonempty_string(service_config const& config, std::string const& key)
 }
 
 // Reads the settings of the status sync component. The local status mirror
-// also uses the staleness window. No key sets retry_backoff_cap, thus it
-// keeps its default value.
+// also uses the staleness window. No key sets retry_backoff_cap or
+// catch_up_receive_wait, thus they keep their default values.
 status_sync_settings
 read_sync_settings(service_config const& config)
 {
@@ -268,6 +268,9 @@ class owning_aws_pool : public pool_intf, public pool_job_status_view_intf
 {
  public:
     // channel can be null. Then the pool has no status sync component.
+    // The status sync component looks up a lost record in ac. The pool
+    // does not own ac; the caller must keep it valid for the life of the
+    // pool.
     // mirror_store is the durable store for the persisted state of the
     // mirror. The pool does not own it. When mirror_store is null, the pool
     // makes and owns a memory store, and logs a warning, because the state
@@ -278,6 +281,7 @@ class owning_aws_pool : public pool_intf, public pool_job_status_view_intf
         std::unique_ptr<status_channel_intf> channel,
         std::unique_ptr<job_dispatch_intf> dispatch,
         std::unique_ptr<clock_intf> clock,
+        ac_intf& ac,
         status_sync_settings const& sync_settings,
         std::string const& pool_name,
         mutable_store_intf* mirror_store)
@@ -311,7 +315,13 @@ class owning_aws_pool : public pool_intf, public pool_job_status_view_intf
         if (channel_)
         {
             sync_ = std::make_unique<status_sync>(
-                *mirror_, *channel_, *jobs_, *clock_, sync_settings);
+                *mirror_,
+                *channel_,
+                *jobs_,
+                ac,
+                *persistence_,
+                *clock_,
+                sync_settings);
         }
     }
 
@@ -456,6 +466,10 @@ register_aws_pool_from_config(
     // step also resolves the store of the mirror state, so that an absent
     // store stops the registration before a factory call.
     auto values{read_registration_values(config)};
+    if (factories.adjust_sync_settings)
+    {
+        factories.adjust_sync_settings(values.sync);
+    }
     auto const& name{values.name};
     auto* const mirror_store{
         resolve_mirror_store(resources, values.mirror_store)};
@@ -501,7 +515,8 @@ register_aws_pool_from_config(
     // Step 4: the clock, the persistence, the local status mirror, and the
     // status sync component. The owning pool makes the persistence on the
     // store that step 1 resolved. It makes the mirror and the sync
-    // component on the owned job store, channel, and clock.
+    // component on the owned job store, channel, and clock. The sync
+    // component also uses the action cache of step 2.
     auto clock{require_component(factories.make_clock(), "clock")};
 
     // Step 5: the pool, which owns the components.
@@ -511,6 +526,7 @@ register_aws_pool_from_config(
         std::move(channel),
         std::move(dispatch),
         std::move(clock),
+        ac,
         values.sync,
         name,
         mirror_store)};

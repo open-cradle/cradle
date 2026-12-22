@@ -224,7 +224,7 @@ fake_status_channel::generation()
         throw status_channel_lost_error{
             fmt::format("{}: the channel is absent", name_)};
     }
-    co_return fmt::format("generation-{}", generation_);
+    co_return fmt::format("{}/generation-{}", name_, generation_);
 }
 
 void

@@ -91,10 +91,14 @@ class aws_pool : public pool_intf, public pool_job_status_view_intf
     // an aws_credentials_expired_error. Otherwise, throws an
     // aws_transport_error. Throws when the job store throws, or when a run
     // for spec.key exists already (this form does not attach to a run).
+    // An aws_credentials_expired_error of the job store or of the dispatch
+    // goes to the caller with no change.
     cppcoro::task<job_id>
     submit(job_spec spec) override;
 
-    // This form does nothing. The cancel is best-effort.
+    // This form does nothing. The cancel is best-effort. It makes no remote
+    // call, thus it cannot fail with aws_credentials_expired_error. A later
+    // form that calls the job store gives that error to the caller.
     cppcoro::task<void>
     cancel(job_id id) override;
 

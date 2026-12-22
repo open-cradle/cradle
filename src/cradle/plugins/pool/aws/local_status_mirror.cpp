@@ -45,11 +45,13 @@ unconfirm(
 }
 
 // Returns true when the status that the client sees for entry is final:
-// the status is terminal, or this client detached from the job.
+// the status is terminal, this client detached from the job, or the job is
+// lost.
 bool
 is_final_for_client(mirror_entry const& entry)
 {
-    return is_terminal(entry.applied.record.status) || entry.detached;
+    return is_terminal(entry.applied.record.status) || entry.detached
+           || entry.lost;
 }
 
 // Returns the plain record that this client sees for entry. For a detached
@@ -260,6 +262,7 @@ local_status_mirror::track(
     {
         unconfirm(entry, staleness_reason::restarted, clock_.now());
     }
+    entry.lost = false;
     ids_by_key_.insert_or_assign(key, id);
     untracked_.erase(id);
 }
@@ -314,6 +317,7 @@ local_status_mirror::apply(versioned_job_record next)
         co_return apply_outcome::discarded_not_later;
     }
     entry.applied = std::move(next);
+    entry.lost = false;
     confirm(entry);
     co_return apply_outcome::applied;
 }
@@ -335,7 +339,11 @@ local_status_mirror::confirm_all()
     std::scoped_lock lock{mutex_};
     for (auto& [id, entry] : entries_)
     {
-        confirm(entry);
+        // A lost entry stays unconfirmed: no record confirms its status.
+        if (!entry.lost)
+        {
+            confirm(entry);
+        }
     }
 }
 
@@ -352,6 +360,52 @@ local_status_mirror::tracked_non_terminal() const
         }
     }
     return ids;
+}
+
+std::vector<job_id>
+local_status_mirror::unconfirmed_non_terminal() const
+{
+    std::scoped_lock lock{mutex_};
+    std::vector<job_id> ids;
+    for (auto const& [id, entry] : entries_)
+    {
+        if (!is_final_for_client(entry)
+            && entry.confirmation == confirmation_state::unconfirmed)
+        {
+            ids.push_back(id);
+        }
+    }
+    return ids;
+}
+
+std::optional<mirror_entry>
+local_status_mirror::find_entry(job_id const& id) const
+{
+    std::scoped_lock lock{mutex_};
+    auto const it{entries_.find(id)};
+    if (it == entries_.end())
+    {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+void
+local_status_mirror::mark_lost(job_id const& id)
+{
+    std::scoped_lock lock{mutex_};
+    auto const it{entries_.find(id)};
+    if (it == entries_.end() || is_final_for_client(it->second))
+    {
+        return;
+    }
+    it->second.lost = true;
+}
+
+tracked_job_store&
+local_status_mirror::persistence()
+{
+    return persistence_;
 }
 
 void
@@ -437,6 +491,14 @@ local_status_mirror::job_id_from_key(std::string const& key)
 job_record
 local_status_mirror::plain_record_locked(mirror_entry const& entry) const
 {
+    if (entry.lost)
+    {
+        throw job_record_lost_error{fmt::format(
+            "{}: the record of job {} is lost, and the action cache has no "
+            "result for it; submit the request again",
+            name_,
+            entry.applied.record.id)};
+    }
     if (is_stale_locked(entry))
     {
         auto const& id{entry.applied.record.id};
@@ -484,7 +546,12 @@ local_status_mirror::make_status_locked(mirror_entry const& entry) const
     {
         status.wait_reason = versioned.wait_reason;
     }
-    if (entry.confirmation == confirmation_state::confirmed)
+    if (entry.lost)
+    {
+        status.confidence = status_confidence::unknown;
+        status.reason = entry.reason;
+    }
+    else if (entry.confirmation == confirmation_state::confirmed)
     {
         status.confidence = status_confidence::confirmed;
         status.reason = staleness_reason::none;

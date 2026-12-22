@@ -21,6 +21,8 @@
 #include <cradle/inner/requests/uuid.h>
 #include <cradle/inner/resolve/seri_catalog.h>
 #include <cradle/inner/storage/digest.h>
+#include <cradle/plugins/pool/aws/status_sync.h>
+#include <cradle/plugins/pool/aws/tracked_job_store.h>
 
 #include "fake_dispatch.h"
 #include "fake_status_channel.h"
@@ -48,6 +50,29 @@ wait_for_condition(
         std::this_thread::sleep_for(std::chrono::milliseconds{2});
     }
     return true;
+}
+
+// Waits until sync is in state. Returns false when this does not occur in
+// the real-time limit. Uses real time only to wait for the thread of sync.
+inline bool
+wait_for_sync_state(
+    status_sync const& sync,
+    sync_state state,
+    std::chrono::milliseconds timeout = std::chrono::milliseconds{10000})
+{
+    return wait_for_condition([&] { return sync.state() == state; }, timeout);
+}
+
+// Returns keys with no put of the persisted channel state of pool_name. A
+// catch-up of the status sync component puts that value. Thus, a test that
+// examines the order of the entry and index puts uses this function.
+inline std::vector<std::string>
+without_channel_key(
+    std::vector<std::string> keys, std::string const& pool_name)
+{
+    auto const channel_key{tracked_job_channel_key(pool_name)};
+    std::erase(keys, channel_key);
+    return keys;
 }
 
 // After channel reconnected, moves clock in steps of step until a receive

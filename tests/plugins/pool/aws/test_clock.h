@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 
 #include <cradle/plugins/pool/aws/clock_intf.h>
 
@@ -65,11 +67,34 @@ class test_clock
     {
         std::unique_lock lock{mutex_};
         ++waiters_;
+        auto const slot{deadlines_.insert(deadline)};
         // Tell wait_for_waiters that a waiter came.
         changed_.notify_all();
         changed_.wait(lock, [&] { return now_ >= deadline || stop.load(); });
+        deadlines_.erase(slot);
         --waiters_;
         return now_ >= deadline;
+    }
+
+    // Blocks until a caller waits in wait_until with a deadline later than
+    // after. Returns the earliest such deadline. Returns std::nullopt when
+    // the real-time limit ends first. A test uses this member to move the
+    // clock exactly to the next deadline of a different thread, after
+    // that thread handled its previous deadline.
+    std::optional<duration>
+    wait_for_deadline_after(
+        duration after,
+        std::chrono::milliseconds limit = std::chrono::milliseconds{10000})
+    {
+        std::unique_lock lock{mutex_};
+        bool const found{changed_.wait_for(lock, limit, [&] {
+            return deadlines_.upper_bound(after) != deadlines_.end();
+        })};
+        if (!found)
+        {
+            return std::nullopt;
+        }
+        return *deadlines_.upper_bound(after);
     }
 
     // Blocks until n or more callers wait in wait_until, thus the deadline
@@ -90,6 +115,8 @@ class test_clock
     std::condition_variable changed_;
     duration now_{0};
     std::size_t waiters_{0};
+    // The deadline of each caller that waits in wait_until.
+    std::multiset<duration> deadlines_;
 };
 
 // A clock_intf that gives the time of a test_clock. The time of the

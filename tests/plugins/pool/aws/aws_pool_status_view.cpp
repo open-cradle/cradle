@@ -114,6 +114,9 @@ TEST_CASE("aws pool status view: status and attempt are separate values", tag)
         make_fake_aws_pool_factories(
             core, clock, std::chrono::hours{1}, &cas, &ac, &jobs, &dispatch));
     pool_intf& pool{core.pool(pool_name)};
+    // Submit only after the first catch-up of the status sync component.
+    REQUIRE(
+        wait_for_sync_state(*find_aws_status_sync(pool), sync_state::live));
     // The status reaches the mirror through the channel of this client.
     fake_status_channel& channel{jobs->hub()->channel_for("client_a")};
 
@@ -214,6 +217,9 @@ TEST_CASE(
         make_fake_aws_pool_factories(
             core, clock, std::chrono::hours{1}, &cas, &ac, &jobs, &dispatch));
     pool_intf& pool{core.pool(pool_name)};
+    // Submit only after the first catch-up of the status sync component.
+    REQUIRE(
+        wait_for_sync_state(*find_aws_status_sync(pool), sync_state::live));
     auto* const sync{find_aws_status_sync(pool)};
     REQUIRE(sync != nullptr);
     fake_status_channel& channel{jobs->hub()->channel_for("client_a")};

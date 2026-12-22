@@ -74,7 +74,9 @@ class fake_status_channel : public status_channel_intf
     cppcoro::task<void>
     acknowledge(std::vector<std::string> receipts) override;
 
-    // Returns "generation-N". N changes only through recreate().
+    // Returns "NAME/generation-N", with the name of the channel. N changes
+    // only through recreate(). Thus, two channels never give the same
+    // generation, as for two queues on the AWS side.
     cppcoro::task<std::string>
     generation() override;
 

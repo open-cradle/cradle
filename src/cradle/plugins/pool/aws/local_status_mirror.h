@@ -48,6 +48,11 @@ struct mirror_entry
     // True after this client cancelled the job and thus detached from it.
     // The run can continue for other clients.
     bool detached{false};
+    // True when a catch-up found no authoritative record for the job, and
+    // the action cache had no result for its request key. The job is then
+    // lost, and get() throws job_record_lost_error for it. This flag is
+    // not persisted.
+    bool lost{false};
 };
 
 // The outcome of the application of one record to the mirror.
@@ -113,6 +118,7 @@ class local_status_mirror : public mutable_store_intf,
 
     // For a key "jobs/JOB_ID", gives the plain record of the job, encoded
     // with serialize_job_record. The rules are:
+    // 0. A lost entry (see mark_lost()): throws job_record_lost_error.
     // 1. A tracked entry with a terminal status: returns the record. A
     //    terminal status stays valid while the entry is unconfirmed.
     // 2. A detached entry with a non-terminal status: returns the record
@@ -147,14 +153,16 @@ class local_status_mirror : public mutable_store_intf,
     // - unknown, with the reason of the entry, for a non-terminal entry
     //   that is unconfirmed for the staleness window or longer.
     // For a detached entry with a non-terminal status, the status is
-    // cancelled.
+    // cancelled. For a lost entry, the confidence is unknown, with the
+    // reason of the entry, and the status is the held status.
     std::optional<pool_job_status>
     find_job_status(request_key const& key) const override;
 
     // Starts to track the job of seed, with the given confirmation state.
     // When the mirror already tracks the job at the same or a higher
     // version, the held record stays, and only the confirmation state
-    // changes. An unconfirmed entry gets the reason restarted.
+    // changes. An unconfirmed entry gets the reason restarted. The entry is
+    // not lost after this call.
     // Persists the entry and adds the job to the persisted list before the
     // mirror changes. When the persistence throws, the mirror does not
     // change, and this member throws the error.
@@ -164,7 +172,7 @@ class local_status_mirror : public mutable_store_intf,
     // Applies a record that a writer of the authoritative store wrote. The
     // mirror applies next only when it tracks the job, this client did not
     // detach from the job, and is_later_status(held, next) is true. An
-    // applied record makes the entry confirmed.
+    // applied record makes the entry confirmed, and not lost.
     // Persists the new entry before the mirror changes. When the
     // persistence throws, the mirror does not change, and this member
     // throws the error. The persistence does not write an entry that the
@@ -183,10 +191,32 @@ class local_status_mirror : public mutable_store_intf,
     void
     confirm_all();
 
-    // Returns the ids of the tracked jobs whose status is not terminal and
-    // from which this client did not detach.
+    // Returns the ids of the tracked jobs whose status is not terminal,
+    // from which this client did not detach, and that are not lost.
     std::vector<job_id>
     tracked_non_terminal() const;
+
+    // Returns the ids of tracked_non_terminal() whose entry is
+    // unconfirmed.
+    std::vector<job_id>
+    unconfirmed_non_terminal() const;
+
+    // Returns a copy of the entry of the job, or std::nullopt when the
+    // mirror does not track the job.
+    std::optional<mirror_entry>
+    find_entry(job_id const& id) const;
+
+    // Marks the entry of a tracked job as lost. After this call, get()
+    // throws job_record_lost_error for the job, until a later record is
+    // applied or tracked. An entry with a terminal status, or a detached
+    // entry, does not change. When the mirror does not track the job, this
+    // member does nothing. This member changes only the memory state.
+    void
+    mark_lost(job_id const& id);
+
+    // Returns the persistence of this mirror.
+    tracked_job_store&
+    persistence();
 
     // Stops to track the job and removes its entry. After this call, get()
     // does not read the job from the authoritative job store, until a

@@ -643,6 +643,8 @@ TEST_CASE("local status mirror: registration uses the clock seam", tag)
     auto const& view{dynamic_cast<pool_job_status_view_intf const&>(pool)};
     auto* const sync{find_aws_status_sync(pool)};
     REQUIRE(sync != nullptr);
+    // Submit only after the first catch-up of the sync component.
+    REQUIRE(wait_for_sync_state(*sync, sync_state::live));
     fake_status_channel& channel{jobs->hub()->channel_for(options.client_id)};
 
     // Submit a real job with a blob input and an int input. The start delay

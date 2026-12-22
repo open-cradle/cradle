@@ -85,6 +85,18 @@ make_pool_settings()
     return settings;
 }
 
+// Returns the settings of the sync component of these tests: the default
+// values, with a catch-up receive wait of 0 s. The test clock moves only
+// when a test moves it, thus a catch-up receive must not wait on the
+// clock.
+status_sync_settings
+make_sync_settings()
+{
+    status_sync_settings settings;
+    settings.catch_up_receive_wait = std::chrono::seconds{0};
+    return settings;
+}
+
 // One client of the AWS pool in a process with more clients: its own
 // identity, channel, mirror, sync component, and pool. The clients share
 // the job store, the dispatch, the CAS, and the action cache.
@@ -109,7 +121,14 @@ struct pool_client
               make_status_channel_name(hub.prefix(), identity.client_id()))},
           mirror{
               client_id + "/mirror", jobs, std::chrono::seconds{300}, clock},
-          sync{mirror, *channel, jobs, clock, status_sync_settings{}},
+          sync{
+              mirror,
+              *channel,
+              jobs,
+              ac,
+              mirror.persistence(),
+              clock,
+              make_sync_settings()},
           pool{make_aws_pool(
               "aws_pool_" + client_id,
               cas,
@@ -178,6 +197,10 @@ TEST_CASE(
         REQUIRE(b.channel->channel_name() == prefix + "client_b");
         auto& channel_a{hub->channel_for("client_a")};
         auto& channel_b{hub->channel_for("client_b")};
+        // Each sync component does a catch-up, then goes to live. An idle
+        // receive occurs only in the live state.
+        REQUIRE(wait_for_sync_state(a.sync, sync_state::live));
+        REQUIRE(wait_for_sync_state(b.sync, sync_state::live));
         REQUIRE(channel_a.wait_for_idle_receive() != 0);
         REQUIRE(channel_b.wait_for_idle_receive() != 0);
 

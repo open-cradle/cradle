@@ -11,6 +11,7 @@
 #include <cradle/plugins/pool/aws/job_dispatch_intf.h>
 #include <cradle/plugins/pool/aws/remote_storage.h>
 #include <cradle/plugins/pool/aws/status_channel_intf.h>
+#include <cradle/plugins/pool/aws/status_sync.h>
 
 namespace cradle {
 
@@ -59,12 +60,23 @@ struct aws_pool_factories
     // component. A test can supply a manual clock.
     std::function<std::unique_ptr<clock_intf>()> make_clock{
         &make_steady_clock};
+
+    // Changes the settings of the status sync component after the
+    // dispatcher read them from the config, and before it makes the local
+    // status mirror and the status sync component. When this member is
+    // empty, the dispatcher uses the settings from the config with no
+    // change. A test can use this member to set a value that no config key
+    // sets, for example catch_up_receive_wait. The status sync component
+    // validates the changed settings.
+    std::function<void(status_sync_settings&)> adjust_sync_settings;
 };
 
 // When pool/factory is aws_pool_config_values::AWS_POOL, builds the AWS pool
 // and its components, and registers the pool on resources as the default
 // pool. The steps are:
 // 1. Read and validate all settings, and make the status channel name.
+//    When factories.adjust_sync_settings is set, call it on the settings
+//    of the status sync component.
 //    Resolve the store for the persisted state of the mirror on resources:
 //    the store that aws/mirror_store names, or else the default mutable
 //    store. This step calls no factory.
@@ -73,7 +85,8 @@ struct aws_pool_factories
 // 3. Make the authoritative job store, the status channel, and the
 //    dispatch.
 // 4. Make the clock, the tracked_job_store on the resolved store, the
-//    local status mirror, and the status sync component.
+//    local status mirror, and the status sync component. The status sync
+//    component uses the action cache of step 2.
 // 5. Make the pool with make_aws_pool, and register it.
 // 6. Start the status sync component.
 // The registered pool owns the components. Before the pool destroys them,
