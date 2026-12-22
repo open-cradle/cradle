@@ -4,12 +4,14 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
 #include <vector>
 
+#include <cppcoro/async_mutex.hpp>
 #include <cppcoro/task.hpp>
 
 #include <cradle/inner/pool/job_types.h>
@@ -17,6 +19,7 @@
 #include <cradle/inner/storage/digest.h>
 #include <cradle/inner/storage/mutable_store_intf.h>
 #include <cradle/plugins/pool/aws/clock_intf.h>
+#include <cradle/plugins/pool/aws/tracked_job_store.h>
 #include <cradle/plugins/pool/aws/versioned_job_record.h>
 
 namespace cradle {
@@ -74,11 +77,24 @@ class local_status_mirror : public mutable_store_intf,
                             public pool_job_status_view_intf
 {
  public:
-    // Makes an empty mirror. The mirror reads a job that it does not track
-    // from jobs. A non-terminal entry that stays unconfirmed for
-    // staleness_window or longer is stale. The mirror gets the time from
-    // clock. The mirror does not own jobs or clock. The caller must keep
-    // them valid for the life of the mirror.
+    // Makes an empty mirror that persists its entries through persistence.
+    // The mirror reads a job that it does not track from jobs. A
+    // non-terminal entry that stays unconfirmed for staleness_window or
+    // longer is stale. The mirror gets the time from clock. The mirror does
+    // not own persistence, jobs, or clock. The caller must keep them valid
+    // for the life of the mirror. The constructor reads no persisted state.
+    // Call load() for that.
+    local_status_mirror(
+        std::string name,
+        tracked_job_store& persistence,
+        authoritative_job_store_intf& jobs,
+        std::chrono::seconds staleness_window,
+        clock_intf& clock);
+
+    // Makes an empty mirror as the constructor above does, but on a
+    // tracked_job_store that the mirror owns. That store keeps its values
+    // in an owned memory store, thus the values are not durable. Only a
+    // test can use this form.
     local_status_mirror(
         std::string name,
         authoritative_job_store_intf& jobs,
@@ -139,6 +155,9 @@ class local_status_mirror : public mutable_store_intf,
     // When the mirror already tracks the job at the same or a higher
     // version, the held record stays, and only the confirmation state
     // changes. An unconfirmed entry gets the reason restarted.
+    // Persists the entry and adds the job to the persisted list before the
+    // mirror changes. When the persistence throws, the mirror does not
+    // change, and this member throws the error.
     cppcoro::task<void>
     track(versioned_job_record seed, confirmation_state confirmation);
 
@@ -146,6 +165,10 @@ class local_status_mirror : public mutable_store_intf,
     // mirror applies next only when it tracks the job, this client did not
     // detach from the job, and is_later_status(held, next) is true. An
     // applied record makes the entry confirmed.
+    // Persists the new entry before the mirror changes. When the
+    // persistence throws, the mirror does not change, and this member
+    // throws the error. The persistence does not write an entry that the
+    // persisted list does not hold, for example an entry that get() added.
     cppcoro::task<apply_outcome>
     apply(versioned_job_record next);
 
@@ -167,12 +190,44 @@ class local_status_mirror : public mutable_store_intf,
 
     // Stops to track the job and removes its entry. After this call, get()
     // does not read the job from the authoritative job store, until a
-    // track() of the job. The pool uses this member to clean up after a
-    // dispatch failure.
+    // track() of the job. This member changes only the memory state. The
+    // persisted list keeps the job. Use forget() to remove the job from the
+    // persisted list too.
     void
     untrack(job_id const& id);
 
+    // Does the same as untrack(), then removes the job from the persisted
+    // list. The pool uses this member to clean up after a failure in
+    // submit. The memory entry is removed also when the persistence throws.
+    // Then this member throws the error.
+    cppcoro::task<void>
+    forget(job_id id);
+
+    // Reloads the persisted entries, and returns the persisted state. Call
+    // this member at start, before the first track(). For each intact
+    // entry:
+    // - When the mirror does not track the job, the mirror adds the entry.
+    //   When the mirror holds the job at a lower version, the persisted
+    //   record replaces the held record.
+    // - A non-terminal entry becomes unconfirmed, with the reason
+    //   restarted. A terminal entry that the mirror adds is confirmed,
+    //   because a terminal status does not change.
+    // The mirror does not add the jobs in loaded_state::unreadable. A get()
+    // of such a job reads the authoritative job store one time. Throws when
+    // the persistence throws. Then the mirror does not change.
+    cppcoro::task<loaded_state>
+    load();
+
  private:
+    // The constructor of the form that owns its persistence. owned_durable
+    // must not be null.
+    local_status_mirror(
+        std::unique_ptr<mutable_store_intf> owned_durable,
+        std::string name,
+        authoritative_job_store_intf& jobs,
+        std::chrono::seconds staleness_window,
+        clock_intf& clock);
+
     // Returns the id in key when key has the form "jobs/JOB_ID". Otherwise,
     // returns std::nullopt.
     static std::optional<job_id>
@@ -194,9 +249,22 @@ class local_status_mirror : public mutable_store_intf,
     make_status_locked(mirror_entry const& entry) const;
 
     std::string const name_;
+
+    // The memory store and the persistence of the form that owns its
+    // persistence. Both are null for the other form.
+    std::unique_ptr<mutable_store_intf> owned_durable_;
+    std::unique_ptr<tracked_job_store> owned_persistence_;
+
+    tracked_job_store& persistence_;
     authoritative_job_store_intf& jobs_;
     std::chrono::seconds const staleness_window_;
     clock_intf& clock_;
+
+    // Makes track(), apply(), forget(), and load() run one at a time. Thus,
+    // the persisted values change in the same order as the entries. A
+    // member that holds this lock does not hold mutex_ while it waits for
+    // the persistence.
+    cppcoro::async_mutex write_mutex_;
 
     // Locks entries_, ids_by_key_, and untracked_.
     mutable std::mutex mutex_;

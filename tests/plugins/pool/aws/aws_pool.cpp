@@ -1,12 +1,15 @@
 #include <cradle/plugins/pool/aws/aws_pool.h>
 
 #include <chrono>
+#include <cstddef>
 #include <exception>
 #include <future>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <catch2/catch.hpp>
 #include <cppcoro/sync_wait.hpp>
@@ -25,14 +28,17 @@
 #include <cradle/inner/storage/ac_intf.h>
 #include <cradle/inner/storage/cas_intf.h>
 #include <cradle/inner/storage/content_helpers.h>
+#include <cradle/inner/storage/memory_mutable_store.h>
 #include <cradle/plugins/pool/aws/aws_pool_errors.h>
 #include <cradle/plugins/pool/aws/local_status_mirror.h>
+#include <cradle/plugins/pool/aws/tracked_job_store.h>
 #include <cradle/plugins/pool/aws/versioned_job_record.h>
 
 #include "aws_pool_test_helpers.h"
 #include "fake_aws_pool_env.h"
 #include "fake_dispatch.h"
 #include "fake_job_store.h"
+#include "fault_injecting_mutable_store.h"
 #include "mixed_tree.h"
 
 using namespace cradle;
@@ -43,6 +49,25 @@ char const tag[] = "[plugins][pool][aws][aws_pool]";
 
 // A start delay that the test never ends, thus the job stays queued.
 constexpr std::chrono::hours held_start_delay{1};
+
+// Returns options with a held start and a mirror store on durable.
+fake_aws_pool_options
+durable_options(memory_mutable_store_impl& durable)
+{
+    fake_aws_pool_options options;
+    options.start_delay = held_start_delay;
+    options.mirror_durable = &durable;
+    return options;
+}
+
+// Loads the persisted state of pool_name from durable through a new store,
+// as after a restart.
+loaded_state
+reload(memory_mutable_store_impl& durable, std::string const& pool_name)
+{
+    tracked_job_store fresh{durable, pool_name};
+    return cppcoro::sync_wait(fresh.load());
+}
 
 } // namespace
 
@@ -293,4 +318,253 @@ TEST_CASE("aws_pool polls read only the mirror during a queued wait", tag)
     // component can do one sweep, with one get_records call.
     REQUIRE(env.jobs().get_record_calls() == 0);
     REQUIRE(env.jobs().get_records_calls() <= 1);
+}
+
+// Durable state
+
+TEST_CASE("aws_pool persistence: submit persists the entry and the index", tag)
+{
+    memory_mutable_store_impl durable{"durable"};
+    fake_aws_pool_env env{durable_options(durable)};
+    seri_catalog cat{env.resources().get_seri_registry()};
+    auto job{make_concat_job(
+        cat,
+        env.pool(),
+        "aws_pool/persist_submit",
+        make_blob(std::string(32, 'p')),
+        12,
+        env.options().input_size_boundary)};
+    std::string const& pool_name{env.options().pool_name};
+
+    job_id const id{cppcoro::sync_wait(env.pool().submit(job.spec))};
+
+    // When submit returns, the entry and then the index are in the store.
+    auto const keys{env.mirror_faults().put_keys()};
+    REQUIRE(keys.size() >= 2);
+    REQUIRE(keys[0] == tracked_job_entry_key(pool_name, id));
+    REQUIRE(keys[1] == tracked_job_index_key(pool_name, 0));
+    auto const state{reload(durable, pool_name)};
+    REQUIRE(state.unreadable.empty());
+    REQUIRE(state.entries.size() == 1);
+    auto const& entry{state.entries[0]};
+    REQUIRE(entry.applied.record.id == id);
+    REQUIRE(entry.key == job.key);
+    REQUIRE(entry.applied.record.status == job_status::queued);
+    REQUIRE(entry.applied.version == 1);
+    REQUIRE(entry.applied.attempt == 1);
+    REQUIRE_FALSE(entry.detached);
+}
+
+TEST_CASE("aws_pool persistence: a failed put fails submit and cleans up", tag)
+{
+    memory_mutable_store_impl durable{"durable"};
+    fake_aws_pool_env env{durable_options(durable)};
+    seri_catalog cat{env.resources().get_seri_registry()};
+    auto job{make_concat_job(
+        cat,
+        env.pool(),
+        "aws_pool/persist_fail",
+        make_blob(std::string(32, 'q')),
+        13,
+        env.options().input_size_boundary)};
+    std::string const& pool_name{env.options().pool_name};
+    std::string const entry_pattern{"aws_mirror/" + pool_name + "/entry/*"};
+
+    SECTION("the entry put fails")
+    {
+        env.mirror_faults().fail_next_put(entry_pattern, false);
+    }
+    SECTION("the entry put fails after it landed")
+    {
+        env.mirror_faults().fail_next_put(entry_pattern, true);
+    }
+    SECTION("the index put fails")
+    {
+        env.mirror_faults().fail_next_put(
+            tracked_job_index_key(pool_name, 0), false);
+    }
+
+    REQUIRE_THROWS_AS(
+        cppcoro::sync_wait(env.pool().submit(job.spec)), injected_put_error);
+    REQUIRE(env.mirror_faults().pending_faults() == 0);
+
+    // The job did not go to the dispatch, and this client is not a tracker.
+    REQUIRE(env.dispatch().dispatch_calls() == 0);
+    REQUIRE(env.jobs().create_run_calls() == 1);
+    REQUIRE(env.jobs().unregister_tracker_calls() == 1);
+    auto const id{env.jobs().peek_id(job.key)};
+    REQUIRE(id.has_value());
+    REQUIRE_FALSE(env.jobs().is_tracker(*id, env.options().client_id));
+
+    // The mirror and the persisted list do not hold the job.
+    REQUIRE_FALSE(env.status_view().find_job_status(job.key).has_value());
+    REQUIRE_FALSE(
+        cppcoro::sync_wait(env.mirror().exists(job_record_key(*id))));
+    auto const state{reload(durable, pool_name)};
+    REQUIRE(state.entries.empty());
+    REQUIRE(state.unreadable.empty());
+}
+
+TEST_CASE("aws_pool persistence: a dispatch failure unlists the job", tag)
+{
+    memory_mutable_store_impl durable{"durable"};
+    fake_aws_pool_env env{durable_options(durable)};
+    seri_catalog cat{env.resources().get_seri_registry()};
+    auto job{make_concat_job(
+        cat,
+        env.pool(),
+        "aws_pool/persist_dispatch_failure",
+        make_blob(std::string(32, 'r')),
+        14,
+        env.options().input_size_boundary)};
+    std::string const& pool_name{env.options().pool_name};
+    env.dispatch().set_dispatch_error(
+        std::make_exception_ptr(std::runtime_error{"queue is down"}));
+
+    REQUIRE_THROWS_AS(
+        cppcoro::sync_wait(env.pool().submit(job.spec)), aws_transport_error);
+
+    // The submit persisted the job, then the clean-up removed it from the
+    // index.
+    auto const id{env.jobs().peek_id(job.key)};
+    REQUIRE(id.has_value());
+    REQUIRE(
+        env.mirror_faults().put_keys()
+        == std::vector<std::string>{
+            tracked_job_entry_key(pool_name, *id),
+            tracked_job_index_key(pool_name, 0),
+            tracked_job_index_key(pool_name, 1)});
+    auto const state{reload(durable, pool_name)};
+    REQUIRE(state.entries.empty());
+    REQUIRE(state.unreadable.empty());
+}
+
+TEST_CASE("aws_pool persistence: a restart gives back the tracked job", tag)
+{
+    memory_mutable_store_impl durable{"durable"};
+    job_id id;
+    request_key key;
+    {
+        fake_aws_pool_env env{durable_options(durable)};
+        seri_catalog cat{env.resources().get_seri_registry()};
+        auto job{make_concat_job(
+            cat,
+            env.pool(),
+            "aws_pool/persist_restart",
+            make_blob(std::string(32, 's')),
+            15,
+            env.options().input_size_boundary)};
+        id = cppcoro::sync_wait(env.pool().submit(job.spec));
+        key = job.key;
+        auto const seeded{env.status_view().find_job_status(key)};
+        REQUIRE(seeded.has_value());
+        REQUIRE(seeded->confidence == status_confidence::confirmed);
+    }
+
+    // A new pool on the same durable store. The pool does not load the
+    // state yet, thus the test calls load() on the mirror. The sync
+    // component stops first, thus no receive confirms the entry.
+    fake_aws_pool_env env{durable_options(durable)};
+    env.stop_sync();
+    REQUIRE_FALSE(env.status_view().find_job_status(key).has_value());
+    auto const state{cppcoro::sync_wait(env.mirror().load())};
+    REQUIRE(state.entries.size() == 1);
+    REQUIRE(state.entries[0].applied.record.id == id);
+    REQUIRE(state.unreadable.empty());
+
+    auto const status{env.status_view().find_job_status(key)};
+    REQUIRE(status.has_value());
+    REQUIRE(status->id == id);
+    REQUIRE(status->status == job_status::queued);
+    REQUIRE(status->confidence == status_confidence::possibly_stale);
+    REQUIRE(status->reason == staleness_reason::restarted);
+    auto const bytes{cppcoro::sync_wait(env.mirror().get(job_record_key(id)))};
+    REQUIRE(bytes.has_value());
+    REQUIRE(deserialize_job_record(*bytes).status == job_status::queued);
+    REQUIRE(env.jobs().get_record_calls() == 0);
+}
+
+TEST_CASE("aws_pool persistence: no credential setting is persisted", tag)
+{
+    std::string const profile{"cradle-test-profile-7f3a"};
+    memory_mutable_store_impl durable{"durable"};
+    fake_aws_pool_options options;
+    options.mirror_durable = &durable;
+    options.credential_profile = profile;
+    fake_aws_pool_env env{options};
+    seri_catalog cat{env.resources().get_seri_registry()};
+    auto job{make_concat_job(
+        cat,
+        env.pool(),
+        "aws_pool/persist_no_secret",
+        make_blob(std::string(32, 't')),
+        16,
+        env.options().input_size_boundary)};
+
+    // Run the job to the end, thus the store holds each kind of write.
+    job_id const id{cppcoro::sync_wait(env.pool().submit(job.spec))};
+    non_caching_request_resolution_context ctx{env.resources()};
+    job_record const record{
+        cppcoro::sync_wait(observe_until_terminal(ctx, env.pool(), id))};
+    REQUIRE(record.status == job_status::succeeded);
+    env.stop_sync();
+    auto const state{reload(durable, options.pool_name)};
+    REQUIRE(state.entries.size() == 1);
+    REQUIRE(state.entries[0].applied.record.status == job_status::succeeded);
+
+    // Scan each persisted value for the credential settings of the config.
+    auto const keys{env.mirror_faults().put_keys()};
+    std::set<std::string> const unique{keys.begin(), keys.end()};
+    REQUIRE(unique.size() >= 2);
+    std::size_t scanned{0};
+    for (auto const& key : unique)
+    {
+        auto const value{cppcoro::sync_wait(durable.get(key))};
+        REQUIRE(value.has_value());
+        std::string const bytes{
+            reinterpret_cast<char const*>(value->data()), value->size()};
+        INFO("key " << key);
+        REQUIRE(bytes.find(profile) == std::string::npos);
+        REQUIRE(bytes.find("profile") == std::string::npos);
+        REQUIRE(bytes.find("credential") == std::string::npos);
+        REQUIRE(key.find(profile) == std::string::npos);
+        // The scan is not empty: each value holds the job id.
+        REQUIRE(
+            (bytes.find(id) != std::string::npos
+             || key == tracked_job_channel_key(options.pool_name)));
+        scanned += bytes.size();
+    }
+    REQUIRE(scanned > 0);
+}
+
+// The index put of submit throws after the value landed. Thus, the durable
+// index lists the job, but the memory list of the store does not. The
+// clean-up of submit must write the index again without the job. A restart
+// must then list no job.
+TEST_CASE(
+    "aws_pool persistence: a landed failed index put is removed by the "
+    "clean-up",
+    "[plugins][pool][aws][aws_pool][landed_index_put]")
+{
+    memory_mutable_store_impl durable{"durable"};
+    fake_aws_pool_env env{durable_options(durable)};
+    seri_catalog cat{env.resources().get_seri_registry()};
+    auto job{make_concat_job(
+        cat,
+        env.pool(),
+        "aws_pool/persist_landed_index",
+        make_blob(std::string(32, 'u')),
+        17,
+        env.options().input_size_boundary)};
+    std::string const& pool_name{env.options().pool_name};
+    env.mirror_faults().fail_next_put(
+        tracked_job_index_key(pool_name, 0), true);
+
+    REQUIRE_THROWS_AS(
+        cppcoro::sync_wait(env.pool().submit(job.spec)), injected_put_error);
+    REQUIRE(env.mirror_faults().pending_faults() == 0);
+    // The failed submit leaves no listed job.
+    auto const state{reload(durable, pool_name)};
+    REQUIRE(state.entries.empty());
+    REQUIRE(state.unreadable.empty());
 }

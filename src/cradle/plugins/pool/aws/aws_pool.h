@@ -80,12 +80,15 @@ class aws_pool : public pool_intf, public pool_job_status_view_intf
     // 1. Make a new random-UUID id and a queued record at version 1 and
     //    attempt 1.
     // 2. Make the run in the authoritative job store for this client.
-    // 3. Seed the mirror with the record, as confirmed.
+    // 3. Seed the mirror with the record, as confirmed. The mirror
+    //    persists the tracking entry in this step.
     // 4. Give the job to the dispatch.
-    // When the dispatch throws, removes the tracker entry of this client and
-    // the mirror entry, as a best-effort action. Then throws the dispatch
-    // error when it is an aws_transport_error or an
-    // aws_credentials_expired_error. Otherwise, throws an
+    // When step 3 throws, removes the tracker entry of this client, as a
+    // best-effort action. Then throws the error of step 3.
+    // When the dispatch throws, removes the tracker entry of this client,
+    // the mirror entry, and the persisted entry, as a best-effort action.
+    // Then throws the dispatch error when it is an aws_transport_error or
+    // an aws_credentials_expired_error. Otherwise, throws an
     // aws_transport_error. Throws when the job store throws, or when a run
     // for spec.key exists already (this form does not attach to a run).
     cppcoro::task<job_id>
@@ -104,6 +107,12 @@ class aws_pool : public pool_intf, public pool_job_status_view_intf
     settings() const;
 
  private:
+    // Removes the tracker entry of client for job id, and makes the mirror
+    // forget the job. Each step is a best-effort action: this member logs a
+    // failure and does not throw.
+    cppcoro::task<void>
+    clean_up_failed_submit(job_id id, std::string client);
+
     std::string const name_;
     cas_intf& cas_;
     ac_intf& ac_;

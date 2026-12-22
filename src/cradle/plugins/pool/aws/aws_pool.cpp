@@ -114,10 +114,27 @@ aws_pool::submit(job_spec spec)
             created.id)};
     }
 
-    co_await mirror_.track(std::move(initial), confirmation_state::confirmed);
-
     // A coroutine cannot co_await in a handler. Thus, the handlers keep the
     // error, and the clean-up occurs after them.
+
+    // The mirror persists the tracking entry before track() returns. Thus,
+    // the entry is persisted before submit returns.
+    std::exception_ptr track_error;
+    try
+    {
+        co_await mirror_.track(
+            std::move(initial), confirmation_state::confirmed);
+    }
+    catch (...)
+    {
+        track_error = std::current_exception();
+    }
+    if (track_error)
+    {
+        co_await clean_up_failed_submit(id, client);
+        std::rethrow_exception(track_error);
+    }
+
     std::exception_ptr dispatch_error;
     try
     {
@@ -150,6 +167,13 @@ aws_pool::submit(job_spec spec)
         co_return id;
     }
 
+    co_await clean_up_failed_submit(id, client);
+    std::rethrow_exception(dispatch_error);
+}
+
+cppcoro::task<void>
+aws_pool::clean_up_failed_submit(job_id id, std::string client)
+{
     // Best-effort clean-up: this client must not stay tracked for a job
     // that did not go to the dispatch queue.
     bool unregistered{true};
@@ -166,13 +190,28 @@ aws_pool::submit(job_spec spec)
         ensure_logger("aws_pool")
             ->warn(
                 "pool {}: could not remove the tracker entry of job {} after "
-                "a "
-                "dispatch failure",
+                "a failure in submit",
                 name_,
                 id);
     }
-    mirror_.untrack(id);
-    std::rethrow_exception(dispatch_error);
+    bool forgotten{true};
+    try
+    {
+        co_await mirror_.forget(id);
+    }
+    catch (...)
+    {
+        forgotten = false;
+    }
+    if (!forgotten)
+    {
+        ensure_logger("aws_pool")
+            ->warn(
+                "pool {}: could not remove job {} from the persisted list "
+                "after a failure in submit",
+                name_,
+                id);
+    }
 }
 
 cppcoro::task<void>

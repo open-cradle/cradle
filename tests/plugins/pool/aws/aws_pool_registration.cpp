@@ -11,22 +11,28 @@
 #include <catch2/catch.hpp>
 #include <cppcoro/sync_wait.hpp>
 
+#include <cradle/inner/core/type_interfaces.h>
 #include <cradle/inner/pool/pool_config_keys.h>
 #include <cradle/inner/pool/pool_intf.h>
 #include <cradle/inner/pool/pool_job_status_view.h>
+#include <cradle/inner/resolve/seri_catalog.h>
 #include <cradle/inner/service/config.h>
 #include <cradle/inner/service/resources.h>
 #include <cradle/inner/storage/ac_intf.h>
 #include <cradle/inner/storage/cas_intf.h>
+#include <cradle/inner/storage/memory_mutable_store.h>
 #include <cradle/inner/storage/mutable_store_intf.h>
 #include <cradle/plugins/pool/aws/aws_pool_config_keys.h>
 #include <cradle/plugins/pool/aws/local_status_mirror.h>
 #include <cradle/plugins/pool/aws/status_sync.h>
+#include <cradle/plugins/pool/aws/tracked_job_store.h>
 
+#include "aws_pool_test_helpers.h"
 #include "fake_aws_pool_env.h"
 #include "fake_dispatch.h"
 #include "fake_job_store.h"
 #include "fake_status_channel.h"
+#include "fault_injecting_mutable_store.h"
 #include "test_clock.h"
 
 using namespace cradle;
@@ -135,6 +141,40 @@ require_accepted(service_config_map const& config)
         resources, factories.make(resources, clock)));
     REQUIRE(factories.calls.size() == 5);
     REQUIRE_NOTHROW(resources.pool());
+}
+
+// Registers the pool with factories on resources, submits one job with a
+// held start, and returns the job id. Then stops the sync component and
+// the dispatch. The caller must keep clock valid for the life of resources.
+job_id
+submit_one_job(
+    inner_resources& resources, test_clock& clock, std::string const& uuid)
+{
+    counting_factories factories;
+    auto made{factories.make(resources, clock)};
+    auto fakes{make_fake_aws_pool_factories(
+        resources,
+        clock,
+        std::chrono::hours{1},
+        &factories.cas,
+        &factories.ac,
+        &factories.jobs,
+        &factories.dispatch)};
+    made.make_dispatch = fakes.make_dispatch;
+    register_aws_pool_from_config(resources, std::move(made));
+    pool_intf& pool{resources.pool()};
+    seri_catalog cat{resources.get_seri_registry()};
+    auto job{make_concat_job(
+        cat,
+        pool,
+        uuid,
+        make_blob(std::string(32, 'm')),
+        3,
+        fake_aws_pool_options{}.input_size_boundary)};
+    job_id const id{cppcoro::sync_wait(pool.submit(job.spec))};
+    cppcoro::sync_wait(find_aws_status_sync(pool)->shutdown());
+    factories.dispatch->stop();
+    return id;
 }
 
 } // namespace
@@ -334,4 +374,79 @@ TEST_CASE("aws pool registration: the default factories are stubs", tag)
             },
             "names the CAS stub"));
     REQUIRE_THROWS_AS(resources.pool(), std::logic_error);
+}
+
+TEST_CASE("aws pool registration rejects an unknown aws/mirror_store", tag)
+{
+    auto config{make_valid_config()};
+    config[aws_pool_config_keys::MIRROR_STORE] = std::string{"no_such_store"};
+    require_rejected(config);
+
+    // A registered store of a different name does not help.
+    test_clock clock;
+    inner_resources resources{service_config{config}};
+    resources.set_mutable_store(make_memory_mutable_store("other_store"));
+    counting_factories factories;
+    REQUIRE_THROWS_AS(
+        register_aws_pool_from_config(
+            resources, factories.make(resources, clock)),
+        config_error);
+    REQUIRE(factories.calls.empty());
+    REQUIRE_THROWS_AS(resources.pool(), std::logic_error);
+}
+
+TEST_CASE("aws pool registration persists to the named mirror store", tag)
+{
+    // The clock and the durable stores must outlive the resources.
+    test_clock clock;
+    memory_mutable_store_impl named_durable{"named_durable"};
+    memory_mutable_store_impl other_durable{"other_durable"};
+    std::string const pool_name{fake_aws_pool_options{}.pool_name};
+    auto config{make_valid_config()};
+    config[aws_pool_config_keys::MIRROR_STORE] = std::string{"mirror_named"};
+    inner_resources resources{service_config{config}};
+    // The other store is registered last. In this build, inner_resources
+    // then makes it the default mutable store. Thus, a pool that ignores
+    // the name writes to the other store.
+    auto named{std::make_unique<fault_injecting_mutable_store>(
+        "mirror_named", named_durable)};
+    auto* const named_faults{named.get()};
+    resources.set_mutable_store(std::move(named));
+    auto other{std::make_unique<fault_injecting_mutable_store>(
+        "mirror_other", other_durable)};
+    auto* const other_faults{other.get()};
+    resources.set_mutable_store(std::move(other));
+
+    job_id const id{
+        submit_one_job(resources, clock, "aws_registration/named")};
+
+    auto const keys{named_faults->put_keys()};
+    REQUIRE(keys.size() >= 2);
+    REQUIRE(keys[0] == tracked_job_entry_key(pool_name, id));
+    REQUIRE(keys[1] == tracked_job_index_key(pool_name, 0));
+    REQUIRE(other_faults->put_count() == 0);
+    tracked_job_store fresh{named_durable, pool_name};
+    auto const state{cppcoro::sync_wait(fresh.load())};
+    REQUIRE(state.entries.size() == 1);
+    REQUIRE(state.entries[0].applied.record.id == id);
+}
+
+TEST_CASE("aws pool registration: no aws/mirror_store uses the default", tag)
+{
+    test_clock clock;
+    memory_mutable_store_impl durable{"durable"};
+    std::string const pool_name{fake_aws_pool_options{}.pool_name};
+    inner_resources resources{service_config{make_valid_config()}};
+    auto store{
+        std::make_unique<fault_injecting_mutable_store>("default", durable)};
+    auto* const faults{store.get()};
+    resources.set_mutable_store(std::move(store), true);
+
+    job_id const id{
+        submit_one_job(resources, clock, "aws_registration/default")};
+
+    auto const keys{faults->put_keys()};
+    REQUIRE(keys.size() >= 2);
+    REQUIRE(keys[0] == tracked_job_entry_key(pool_name, id));
+    REQUIRE(keys[1] == tracked_job_index_key(pool_name, 0));
 }

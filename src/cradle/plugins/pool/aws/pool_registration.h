@@ -65,20 +65,27 @@ struct aws_pool_factories
 // and its components, and registers the pool on resources as the default
 // pool. The steps are:
 // 1. Read and validate all settings, and make the status channel name.
-//    This step calls no factory.
+//    Resolve the store for the persisted state of the mirror on resources:
+//    the store that aws/mirror_store names, or else the default mutable
+//    store. This step calls no factory.
 // 2. Make the remote CAS and the remote action cache, and register them on
 //    resources.
 // 3. Make the authoritative job store, the status channel, and the
 //    dispatch.
-// 4. Make the clock, the local status mirror, and the status sync
-//    component.
+// 4. Make the clock, the tracked_job_store on the resolved store, the
+//    local status mirror, and the status sync component.
 // 5. Make the pool with make_aws_pool, and register it.
 // 6. Start the status sync component.
 // The registered pool owns the components. Before the pool destroys them,
 // it stops the status sync component.
+// The store that aws/mirror_store names must be registered before this
+// call, and it must be durable in production. When the key is absent and
+// resources have no mutable store, the pool keeps the mirror state in a
+// memory store that it owns, and logs a warning.
 // When pool/factory is absent or names a different backend, this function
-// does nothing. Throws config_error when a necessary key is absent, or when
-// a value is not valid. No key holds a credential, thus this function reads
+// does nothing. Throws config_error when a necessary key is absent, when a
+// value is not valid, or when aws/mirror_store names a store that is not
+// registered. No key holds a credential, thus this function reads
 // no credential from the config.
 void
 register_aws_pool_from_config(inner_resources& resources);

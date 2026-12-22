@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include <cradle/inner/service/config.h>
@@ -19,7 +20,9 @@ class fake_channel_hub;
 class fake_dispatch;
 class fake_job_store;
 class fake_status_channel;
+class fault_injecting_mutable_store;
 class local_status_mirror;
+class mutable_store_intf;
 class pool_intf;
 class pool_job_status_view_intf;
 class status_sync;
@@ -32,6 +35,16 @@ struct fake_aws_pool_options
     std::size_t input_size_boundary{16};
     std::chrono::milliseconds start_delay{0};
     std::string client_id{"client_a"};
+    // When not null, the environment registers a fault injector on this
+    // store as the mutable store mirror_store_name, and sets
+    // aws/mirror_store to that name. The caller must keep the store valid
+    // for the life of the environment. Thus, a restart test can make a new
+    // environment on the same state.
+    mutable_store_intf* mirror_durable{nullptr};
+    std::string mirror_store_name{"aws_mirror_durable"};
+    // When it has a value, the config selects the credential source
+    // "profile" with this profile name.
+    std::optional<std::string> credential_profile;
 };
 
 // Returns a config that selects the AWS pool, with a value for each
@@ -137,6 +150,11 @@ class fake_aws_pool_env
         return *mirror_;
     }
 
+    // The fault injector on options().mirror_durable. Throws
+    // std::logic_error when options().mirror_durable is null.
+    fault_injecting_mutable_store&
+    mirror_faults();
+
     // The status sync component of the pool.
     status_sync&
     sync()
@@ -174,6 +192,7 @@ class fake_aws_pool_env
     fake_dispatch* dispatch_{nullptr};
     local_status_mirror* mirror_{nullptr};
     status_sync* sync_{nullptr};
+    fault_injecting_mutable_store* mirror_faults_{nullptr};
 };
 
 } // namespace cradle

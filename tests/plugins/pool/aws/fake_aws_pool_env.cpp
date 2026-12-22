@@ -24,6 +24,7 @@
 #include "fake_dispatch.h"
 #include "fake_job_store.h"
 #include "fake_status_channel.h"
+#include "fault_injecting_mutable_store.h"
 
 namespace cradle {
 
@@ -44,6 +45,17 @@ make_fake_aws_pool_config(fake_aws_pool_options const& options)
     config[aws_pool_config_keys::STATUS_QUEUE_PREFIX]
         = std::string{"fake-status-"};
     config[aws_pool_config_keys::CLIENT_ID] = options.client_id;
+    if (options.mirror_durable != nullptr)
+    {
+        config[aws_pool_config_keys::MIRROR_STORE] = options.mirror_store_name;
+    }
+    if (options.credential_profile)
+    {
+        config[aws_pool_config_keys::CREDENTIAL_SOURCE]
+            = std::string{"profile"};
+        config[aws_pool_config_keys::CREDENTIAL_PROFILE]
+            = *options.credential_profile;
+    }
     return config;
 }
 
@@ -110,6 +122,13 @@ fake_aws_pool_env::fake_aws_pool_env(fake_aws_pool_options options)
       resources_{std::make_unique<inner_resources>(
           service_config{make_fake_aws_pool_config(options_)})}
 {
+    if (options_.mirror_durable != nullptr)
+    {
+        auto faults{std::make_unique<fault_injecting_mutable_store>(
+            options_.mirror_store_name, *options_.mirror_durable)};
+        mirror_faults_ = faults.get();
+        resources_->set_mutable_store(std::move(faults));
+    }
     register_aws_pool_from_config(
         *resources_,
         make_fake_aws_pool_factories(
@@ -148,6 +167,16 @@ fake_aws_pool_env::stop_sync()
     {
         cppcoro::sync_wait(sync_->shutdown());
     }
+}
+
+fault_injecting_mutable_store&
+fake_aws_pool_env::mirror_faults()
+{
+    if (mirror_faults_ == nullptr)
+    {
+        throw std::logic_error{"the environment has no mirror store"};
+    }
+    return *mirror_faults_;
 }
 
 fake_channel_hub&

@@ -23,10 +23,12 @@
 #include <cradle/inner/service/resources.h>
 #include <cradle/inner/storage/ac_intf.h>
 #include <cradle/inner/storage/cas_intf.h>
+#include <cradle/inner/storage/memory_mutable_store.h>
 #include <cradle/plugins/pool/aws/aws_pool_config_keys.h>
 #include <cradle/plugins/pool/aws/aws_pool_errors.h>
 #include <cradle/plugins/pool/aws/pool_registration.h>
 #include <cradle/plugins/pool/aws/status_sync.h>
+#include <cradle/plugins/pool/aws/tracked_job_store.h>
 #include <cradle/plugins/pool/aws/versioned_job_record.h>
 
 #include "aws_pool_test_helpers.h"
@@ -34,6 +36,7 @@
 #include "fake_dispatch.h"
 #include "fake_job_store.h"
 #include "fake_status_channel.h"
+#include "fault_injecting_mutable_store.h"
 #include "test_clock.h"
 
 using namespace cradle;
@@ -685,4 +688,309 @@ TEST_CASE("local status mirror: registration uses the clock seam", tag)
     cppcoro::sync_wait(sync->shutdown());
     REQUIRE(sync->state() == sync_state::stopped);
     dispatch->stop();
+}
+
+// Durable state
+
+namespace {
+
+// A mirror that persists through a tracked_job_store on a fault injector,
+// on a durable store that the test owns. A restart makes a new fixture on
+// the same durable store.
+struct durable_mirror_fixture
+{
+    explicit durable_mirror_fixture(mutable_store_intf& durable)
+        : faults{"faults", durable}
+    {
+    }
+
+    test_clock clock;
+    test_clock_ref clock_ref{clock};
+    fake_job_store jobs{"mirror_jobs"};
+    fault_injecting_mutable_store faults;
+    tracked_job_store persistence{faults, "mirror_pool"};
+    local_status_mirror mirror{"mirror", persistence, jobs, window, clock_ref};
+
+    std::optional<job_record>
+    get(job_id const& id)
+    {
+        auto const bytes{cppcoro::sync_wait(mirror.get(job_record_key(id)))};
+        if (!bytes)
+        {
+            return std::nullopt;
+        }
+        return deserialize_job_record(*bytes);
+    }
+
+    void
+    track(versioned_job_record seed, confirmation_state confirmation)
+    {
+        cppcoro::sync_wait(mirror.track(std::move(seed), confirmation));
+    }
+
+    apply_outcome
+    apply(versioned_job_record next)
+    {
+        return cppcoro::sync_wait(mirror.apply(std::move(next)));
+    }
+
+    loaded_state
+    load()
+    {
+        return cppcoro::sync_wait(mirror.load());
+    }
+
+    std::optional<pool_job_status>
+    status(job_id const& id) const
+    {
+        return mirror.find_job_status("leaf/" + id);
+    }
+
+    // Requires that the status view of id has the given confidence and
+    // reason.
+    void
+    require_confidence(
+        job_id const& id,
+        status_confidence confidence,
+        staleness_reason reason) const
+    {
+        auto const value{status(id)};
+        REQUIRE(value.has_value());
+        REQUIRE(value->confidence == confidence);
+        REQUIRE(value->reason == reason);
+    }
+};
+
+// Returns the ids of the jobs that a new store on durable lists.
+std::vector<job_id>
+persisted_ids(mutable_store_intf& durable)
+{
+    tracked_job_store fresh{durable, "mirror_pool"};
+    cppcoro::sync_wait(fresh.load());
+    std::vector<job_id> ids;
+    for (auto const& job : fresh.tracked())
+    {
+        ids.push_back(job.id);
+    }
+    return ids;
+}
+
+} // namespace
+
+TEST_CASE("mirror load: a non-terminal entry loads unconfirmed", tag)
+{
+    memory_mutable_store_impl durable{"durable"};
+    {
+        durable_mirror_fixture before{durable};
+        before.track(
+            make_record("job-q", job_status::queued),
+            confirmation_state::confirmed);
+        before.track(
+            make_record("job-r", job_status::queued),
+            confirmation_state::confirmed);
+        REQUIRE(
+            before.apply(make_record("job-r", job_status::running, 2))
+            == apply_outcome::applied);
+        before.track(
+            make_record("job-s", job_status::succeeded, 3),
+            confirmation_state::confirmed);
+        before.track(
+            make_record("job-f", job_status::failed, 3, 2),
+            confirmation_state::unconfirmed);
+    }
+
+    durable_mirror_fixture after{durable};
+    // The constructor reads no persisted state.
+    REQUIRE_FALSE(after.status("job-q").has_value());
+    auto const state{after.load()};
+    REQUIRE(state.entries.size() == 4);
+    REQUIRE(state.unreadable.empty());
+
+    // A non-terminal entry is unconfirmed with the reason restarted, also
+    // when it was confirmed before the restart.
+    for (auto const& [id, status] :
+         {std::pair{job_id{"job-q"}, job_status::queued},
+          std::pair{job_id{"job-r"}, job_status::running}})
+    {
+        INFO("job " << id);
+        after.require_confidence(
+            id,
+            status_confidence::possibly_stale,
+            staleness_reason::restarted);
+        auto const record{after.get(id)};
+        REQUIRE(record.has_value());
+        REQUIRE(record->status == status);
+    }
+    REQUIRE(after.status("job-r")->attempt == 1);
+
+    // A terminal entry is valid: confirmed, and get() gives it.
+    after.require_confidence(
+        "job-s", status_confidence::confirmed, staleness_reason::none);
+    after.require_confidence(
+        "job-f", status_confidence::confirmed, staleness_reason::none);
+    REQUIRE(after.get("job-s")->status == job_status::succeeded);
+    auto const failed{after.get("job-f")};
+    REQUIRE(failed.has_value());
+    REQUIRE(failed->status == job_status::failed);
+    REQUIRE(failed->error == "provider error of job-f");
+    REQUIRE(after.status("job-f")->attempt == 2);
+
+    // After the window, a non-terminal entry is stale, but a terminal entry
+    // stays readable.
+    after.clock.advance(window);
+    REQUIRE_THROWS_AS(after.get("job-q"), aws_status_stale_error);
+    after.require_confidence(
+        "job-q", status_confidence::unknown, staleness_reason::restarted);
+    REQUIRE(after.get("job-s")->status == job_status::succeeded);
+    REQUIRE(after.mirror.tracked_non_terminal().size() == std::size_t{2});
+    REQUIRE(after.jobs.get_record_calls() == 0);
+}
+
+TEST_CASE("mirror load: an apply after a restart persists the change", tag)
+{
+    memory_mutable_store_impl durable{"durable"};
+    {
+        durable_mirror_fixture first{durable};
+        first.track(
+            make_record("job-a", job_status::queued),
+            confirmation_state::confirmed);
+    }
+    {
+        durable_mirror_fixture second{durable};
+        second.load();
+        REQUIRE(
+            second.apply(make_record("job-a", job_status::running, 3))
+            == apply_outcome::applied);
+        second.require_confidence(
+            "job-a", status_confidence::confirmed, staleness_reason::none);
+        REQUIRE(
+            second.faults.put_keys()
+            == std::vector<std::string>{
+                tracked_job_entry_key("mirror_pool", "job-a")});
+    }
+    durable_mirror_fixture third{durable};
+    third.load();
+    auto const status{third.status("job-a")};
+    REQUIRE(status.has_value());
+    REQUIRE(status->status == job_status::running);
+    // The applied version came back: version 3 is not later than itself.
+    REQUIRE(
+        third.apply(make_record("job-a", job_status::succeeded, 3))
+        == apply_outcome::discarded_not_later);
+}
+
+TEST_CASE("mirror load: an unreadable entry is not tracked", tag)
+{
+    memory_mutable_store_impl durable{"durable"};
+    {
+        durable_mirror_fixture before{durable};
+        before.track(
+            make_record("job-a", job_status::queued),
+            confirmation_state::confirmed);
+        before.track(
+            make_record("job-b", job_status::queued),
+            confirmation_state::confirmed);
+        before.faults.tear_next_put(
+            tracked_job_entry_key("mirror_pool", "job-a"));
+        REQUIRE(
+            before.apply(make_record("job-a", job_status::running, 2))
+            == apply_outcome::applied);
+    }
+
+    durable_mirror_fixture after{durable};
+    auto const state{after.load()};
+    REQUIRE(state.entries.size() == 1);
+    REQUIRE(state.entries[0].applied.record.id == "job-b");
+    REQUIRE(state.unreadable.size() == 1);
+    REQUIRE(state.unreadable[0].id == "job-a");
+
+    // The torn entry gives no value from local state. A get() reads the job
+    // store one time.
+    REQUIRE_FALSE(after.status("job-a").has_value());
+    REQUIRE_FALSE(
+        cppcoro::sync_wait(after.mirror.exists(job_record_key("job-a"))));
+    auto const run{make_record("job-a", job_status::running, 4)};
+    REQUIRE(
+        cppcoro::sync_wait(
+            after.jobs.create_run(run.record.key, run, "client_a"))
+            .outcome
+        == create_run_outcome::created);
+    auto const record{after.get("job-a")};
+    REQUIRE(record.has_value());
+    REQUIRE(record->status == job_status::running);
+    REQUIRE(after.jobs.get_record_calls() == 1);
+}
+
+TEST_CASE(
+    "mirror persistence: a failed write leaves the mirror unchanged", tag)
+{
+    memory_mutable_store_impl durable{"durable"};
+    durable_mirror_fixture f{durable};
+    auto const entry_key{tracked_job_entry_key("mirror_pool", "job-a")};
+
+    SECTION("track")
+    {
+        f.faults.fail_next_put(entry_key, false);
+        REQUIRE_THROWS_AS(
+            f.track(
+                make_record("job-a", job_status::queued),
+                confirmation_state::confirmed),
+            injected_put_error);
+        REQUIRE_FALSE(f.status("job-a").has_value());
+        REQUIRE_FALSE(
+            cppcoro::sync_wait(f.mirror.exists(job_record_key("job-a"))));
+        REQUIRE(persisted_ids(durable).empty());
+    }
+    SECTION("apply")
+    {
+        f.track(
+            make_record("job-a", job_status::queued),
+            confirmation_state::unconfirmed);
+        f.faults.fail_next_put(entry_key, false);
+        REQUIRE_THROWS_AS(
+            f.apply(make_record("job-a", job_status::running, 2)),
+            injected_put_error);
+        auto const status{f.status("job-a")};
+        REQUIRE(status.has_value());
+        REQUIRE(status->status == job_status::queued);
+        REQUIRE(status->confidence == status_confidence::possibly_stale);
+        // The same record applies when the write succeeds.
+        REQUIRE(
+            f.apply(make_record("job-a", job_status::running, 2))
+            == apply_outcome::applied);
+        REQUIRE(f.status("job-a")->status == job_status::running);
+    }
+}
+
+TEST_CASE("mirror persistence: forget removes the job from the list", tag)
+{
+    memory_mutable_store_impl durable{"durable"};
+    durable_mirror_fixture f{durable};
+    f.track(
+        make_record("job-a", job_status::queued),
+        confirmation_state::confirmed);
+    f.track(
+        make_record("job-b", job_status::queued),
+        confirmation_state::confirmed);
+    REQUIRE(persisted_ids(durable) == std::vector<job_id>{"job-a", "job-b"});
+
+    // untrack() changes only the memory state.
+    f.mirror.untrack("job-a");
+    REQUIRE_FALSE(f.status("job-a").has_value());
+    REQUIRE(persisted_ids(durable) == std::vector<job_id>{"job-a", "job-b"});
+
+    // forget() also removes the job from the persisted list.
+    cppcoro::sync_wait(f.mirror.forget("job-b"));
+    REQUIRE_FALSE(f.status("job-b").has_value());
+    REQUIRE(persisted_ids(durable) == std::vector<job_id>{"job-a"});
+
+    // A forget() whose write fails still removes the memory entry.
+    f.track(
+        make_record("job-c", job_status::queued),
+        confirmation_state::confirmed);
+    f.faults.fail_next_put("aws_mirror/mirror_pool/index/*", false);
+    REQUIRE_THROWS_AS(
+        cppcoro::sync_wait(f.mirror.forget("job-c")), injected_put_error);
+    REQUIRE_FALSE(f.status("job-c").has_value());
+    REQUIRE(persisted_ids(durable) == std::vector<job_id>{"job-a", "job-c"});
 }

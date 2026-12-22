@@ -1,6 +1,7 @@
 #include <cradle/plugins/pool/aws/local_status_mirror.h>
 
 #include <chrono>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -11,6 +12,7 @@
 #include <fmt/format.h>
 
 #include <cradle/inner/pool/job_record.h>
+#include <cradle/inner/storage/memory_mutable_store.h>
 #include <cradle/plugins/pool/aws/authoritative_job_store_intf.h>
 #include <cradle/plugins/pool/aws/aws_pool_errors.h>
 
@@ -72,10 +74,43 @@ client_record(mirror_entry const& entry)
 
 local_status_mirror::local_status_mirror(
     std::string name,
+    tracked_job_store& persistence,
     authoritative_job_store_intf& jobs,
     std::chrono::seconds staleness_window,
     clock_intf& clock)
     : name_{std::move(name)},
+      persistence_{persistence},
+      jobs_{jobs},
+      staleness_window_{staleness_window},
+      clock_{clock}
+{
+}
+
+local_status_mirror::local_status_mirror(
+    std::string name,
+    authoritative_job_store_intf& jobs,
+    std::chrono::seconds staleness_window,
+    clock_intf& clock)
+    : local_status_mirror(
+        make_memory_mutable_store(name + "/state"),
+        name,
+        jobs,
+        staleness_window,
+        clock)
+{
+}
+
+local_status_mirror::local_status_mirror(
+    std::unique_ptr<mutable_store_intf> owned_durable,
+    std::string name,
+    authoritative_job_store_intf& jobs,
+    std::chrono::seconds staleness_window,
+    clock_intf& clock)
+    : name_{std::move(name)},
+      owned_durable_{std::move(owned_durable)},
+      owned_persistence_{
+          std::make_unique<tracked_job_store>(*owned_durable_, name_)},
+      persistence_{*owned_persistence_},
       jobs_{jobs},
       staleness_window_{staleness_window},
       clock_{clock}
@@ -182,6 +217,32 @@ cppcoro::task<void>
 local_status_mirror::track(
     versioned_job_record seed, confirmation_state confirmation)
 {
+    auto write_lock{co_await write_mutex_.scoped_lock_async()};
+
+    // Make the persisted form of the entry after this call, but do not
+    // change the entry yet.
+    persisted_entry persisted;
+    {
+        std::scoped_lock lock{mutex_};
+        auto const it{entries_.find(seed.record.id)};
+        if (it == entries_.end() || is_later_status(it->second.applied, seed))
+        {
+            persisted.applied = seed;
+        }
+        else
+        {
+            persisted.applied = it->second.applied;
+        }
+        if (it != entries_.end())
+        {
+            persisted.detached = it->second.detached;
+        }
+        persisted.key = persisted.applied.record.key;
+    }
+    // The lock on mutex_ is released here, because the put can resume on a
+    // different thread.
+    co_await persistence_.add(std::move(persisted));
+
     std::scoped_lock lock{mutex_};
     auto const id{seed.record.id};
     auto const key{seed.record.key};
@@ -201,12 +262,42 @@ local_status_mirror::track(
     }
     ids_by_key_.insert_or_assign(key, id);
     untracked_.erase(id);
-    co_return;
 }
 
 cppcoro::task<apply_outcome>
 local_status_mirror::apply(versioned_job_record next)
 {
+    auto write_lock{co_await write_mutex_.scoped_lock_async()};
+
+    // Check the rules and make the persisted form, but do not change the
+    // entry yet.
+    persisted_entry persisted;
+    {
+        std::scoped_lock lock{mutex_};
+        auto const it{entries_.find(next.record.id)};
+        if (it == entries_.end() || it->second.detached)
+        {
+            co_return apply_outcome::not_tracked;
+        }
+        auto const& entry{it->second};
+        if (is_terminal(entry.applied.record.status))
+        {
+            co_return apply_outcome::discarded_terminal;
+        }
+        if (!is_later_status(entry.applied, next))
+        {
+            co_return apply_outcome::discarded_not_later;
+        }
+        persisted.applied = next;
+        persisted.key = entry.applied.record.key;
+        persisted.detached = entry.detached;
+    }
+    // The lock on mutex_ is released here, because the put can resume on a
+    // different thread.
+    co_await persistence_.update(std::move(persisted));
+
+    // Check the rules again: get() or untrack() can change the entry during
+    // the put.
     std::scoped_lock lock{mutex_};
     auto const it{entries_.find(next.record.id)};
     if (it == entries_.end() || it->second.detached)
@@ -279,6 +370,56 @@ local_status_mirror::untrack(job_id const& id)
         ids_by_key_.erase(key_it);
     }
     entries_.erase(it);
+}
+
+cppcoro::task<void>
+local_status_mirror::forget(job_id id)
+{
+    auto write_lock{co_await write_mutex_.scoped_lock_async()};
+    untrack(id);
+    co_await persistence_.remove(std::move(id));
+}
+
+cppcoro::task<loaded_state>
+local_status_mirror::load()
+{
+    auto write_lock{co_await write_mutex_.scoped_lock_async()};
+    auto state{co_await persistence_.load()};
+
+    std::scoped_lock lock{mutex_};
+    auto const now{clock_.now()};
+    for (auto const& loaded : state.entries)
+    {
+        auto const& id{loaded.applied.record.id};
+        auto [it, inserted]{entries_.try_emplace(id)};
+        auto& entry{it->second};
+        if (inserted)
+        {
+            entry.applied = loaded.applied;
+            entry.detached = loaded.detached;
+        }
+        else
+        {
+            if (is_later_status(entry.applied, loaded.applied))
+            {
+                entry.applied = loaded.applied;
+            }
+            entry.detached = entry.detached || loaded.detached;
+        }
+        // The confirmation state is not persisted. Only a terminal status
+        // is sure to be current.
+        if (!is_terminal(entry.applied.record.status))
+        {
+            unconfirm(entry, staleness_reason::restarted, now);
+        }
+        else if (inserted)
+        {
+            confirm(entry);
+        }
+        ids_by_key_.insert_or_assign(entry.applied.record.key, id);
+        untracked_.erase(id);
+    }
+    co_return state;
 }
 
 std::optional<job_id>

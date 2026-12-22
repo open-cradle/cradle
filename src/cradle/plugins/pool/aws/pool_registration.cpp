@@ -19,7 +19,9 @@
 #include <cradle/inner/service/resources.h>
 #include <cradle/inner/storage/ac_intf.h>
 #include <cradle/inner/storage/cas_intf.h>
+#include <cradle/inner/storage/memory_mutable_store.h>
 #include <cradle/inner/storage/mutable_store_intf.h>
+#include <cradle/inner/utilities/logging.h>
 #include <cradle/plugins/pool/aws/aws_credentials.h>
 #include <cradle/plugins/pool/aws/aws_pool.h>
 #include <cradle/plugins/pool/aws/aws_pool_config_keys.h>
@@ -28,6 +30,7 @@
 #include <cradle/plugins/pool/aws/local_status_mirror.h>
 #include <cradle/plugins/pool/aws/status_channel_intf.h>
 #include <cradle/plugins/pool/aws/status_sync.h>
+#include <cradle/plugins/pool/aws/tracked_job_store.h>
 
 namespace cradle {
 
@@ -203,6 +206,40 @@ make_dispatch_config(registration_values const& values)
     return config;
 }
 
+// Returns the durable mutable store that keeps the persisted state of the
+// mirror. When name has a value, returns the store with that name on
+// resources, or throws config_error when there is no such store. When name
+// is empty, returns the default mutable store of resources, or nullptr when
+// there is no default store.
+mutable_store_intf*
+resolve_mirror_store(
+    inner_resources& resources, std::optional<std::string> const& name)
+{
+    if (name)
+    {
+        try
+        {
+            return &resources.mutable_store(*name);
+        }
+        catch (std::logic_error const&)
+        {
+            throw config_error{fmt::format(
+                "config \"{}\" names the mutable store \"{}\", but no "
+                "mutable store with that name is registered",
+                aws_pool_config_keys::MIRROR_STORE,
+                *name)};
+        }
+    }
+    try
+    {
+        return &resources.mutable_store();
+    }
+    catch (std::logic_error const&)
+    {
+        return nullptr;
+    }
+}
+
 // Throws std::logic_error when a factory gave a null value.
 template<typename T>
 std::unique_ptr<T>
@@ -224,12 +261,17 @@ require_component(std::unique_ptr<T> component, char const* what)
 // The destructor stops the status sync component first. Then the members
 // are destroyed in the opposite order of their declaration. Thus, the pool
 // is destroyed first, the sync component is destroyed before the mirror
-// and the channel, the mirror is destroyed before the clock and the job
-// store, and the dispatch is destroyed before the job store.
+// and the channel, the mirror is destroyed before the persistence, the
+// clock, and the job store, and the dispatch is destroyed before the job
+// store.
 class owning_aws_pool : public pool_intf, public pool_job_status_view_intf
 {
  public:
     // channel can be null. Then the pool has no status sync component.
+    // mirror_store is the durable store for the persisted state of the
+    // mirror. The pool does not own it. When mirror_store is null, the pool
+    // makes and owns a memory store, and logs a warning, because the state
+    // is then not durable.
     owning_aws_pool(
         std::unique_ptr<client_identity_provider_intf> identity,
         std::unique_ptr<authoritative_job_store_intf> jobs,
@@ -237,18 +279,35 @@ class owning_aws_pool : public pool_intf, public pool_job_status_view_intf
         std::unique_ptr<job_dispatch_intf> dispatch,
         std::unique_ptr<clock_intf> clock,
         status_sync_settings const& sync_settings,
-        std::string mirror_name)
+        std::string const& pool_name,
+        mutable_store_intf* mirror_store)
         : identity_{std::move(identity)},
           jobs_{std::move(jobs)},
           channel_{std::move(channel)},
           dispatch_{std::move(dispatch)},
           clock_{std::move(clock)},
+          owned_mirror_store_{
+              mirror_store != nullptr
+                  ? nullptr
+                  : make_memory_mutable_store(pool_name + "/mirror_state")},
+          persistence_{std::make_unique<tracked_job_store>(
+              mirror_store != nullptr ? *mirror_store : *owned_mirror_store_,
+              pool_name)},
           mirror_{std::make_unique<local_status_mirror>(
-              std::move(mirror_name),
+              pool_name + "/mirror",
+              *persistence_,
               *jobs_,
               sync_settings.staleness_window,
               *clock_)}
     {
+        if (owned_mirror_store_)
+        {
+            ensure_logger("aws_pool")
+                ->warn(
+                    "pool {}: no mutable store is registered for the mirror "
+                    "state; the state is not durable",
+                    pool_name);
+        }
         if (channel_)
         {
             sync_ = std::make_unique<status_sync>(
@@ -360,6 +419,10 @@ class owning_aws_pool : public pool_intf, public pool_job_status_view_intf
     std::unique_ptr<status_channel_intf> channel_;
     std::unique_ptr<job_dispatch_intf> dispatch_;
     std::unique_ptr<clock_intf> clock_;
+    // The memory store for the mirror state when no durable store is
+    // registered. Otherwise null.
+    std::unique_ptr<mutable_store_intf> owned_mirror_store_;
+    std::unique_ptr<tracked_job_store> persistence_;
     std::unique_ptr<local_status_mirror> mirror_;
     std::unique_ptr<status_sync> sync_;
     std::unique_ptr<pool_intf> pool_;
@@ -389,9 +452,13 @@ register_aws_pool_from_config(
         return;
     }
 
-    // Step 1: read and validate all settings before a factory call.
+    // Step 1: read and validate all settings before a factory call. This
+    // step also resolves the store of the mirror state, so that an absent
+    // store stops the registration before a factory call.
     auto values{read_registration_values(config)};
     auto const& name{values.name};
+    auto* const mirror_store{
+        resolve_mirror_store(resources, values.mirror_store)};
 
     // Step 2: the remote CAS and the remote action cache. The resources own
     // them. The pool refers to them.
@@ -431,9 +498,10 @@ register_aws_pool_from_config(
     auto dispatch{require_component(
         factories.make_dispatch(make_dispatch_config(values)), "dispatch")};
 
-    // Step 4: the clock, the local status mirror, and the status sync
-    // component. The owning pool makes the mirror and the sync component
-    // on the owned job store, channel, and clock.
+    // Step 4: the clock, the persistence, the local status mirror, and the
+    // status sync component. The owning pool makes the persistence on the
+    // store that step 1 resolved. It makes the mirror and the sync
+    // component on the owned job store, channel, and clock.
     auto clock{require_component(factories.make_clock(), "clock")};
 
     // Step 5: the pool, which owns the components.
@@ -444,7 +512,8 @@ register_aws_pool_from_config(
         std::move(dispatch),
         std::move(clock),
         values.sync,
-        name + "/mirror")};
+        name,
+        mirror_store)};
     pool->make_pool(name, cas, ac, std::move(values.pool));
     auto& registered{*pool};
     resources.set_pool(std::move(pool), true);
