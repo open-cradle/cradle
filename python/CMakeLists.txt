@@ -10,3 +10,5 @@ add_test(
         --build ${CMAKE_BINARY_DIR}
         --target integration_tests)
 
+# Stop a run that hangs. A normal run takes approximately 5-6 minutes.
+set_tests_properties(integration_tests PROPERTIES TIMEOUT 900)

@@ -89,9 +89,8 @@ struct args_writer
     {
         for (std::size_t i = 0; i != inputs.size(); ++i)
         {
-            archive(
-                cereal::make_nvp(
-                    "tuple_element" + std::to_string(i), inputs[i]));
+            archive(cereal::make_nvp(
+                "tuple_element" + std::to_string(i), inputs[i]));
         }
     }
 };

@@ -104,9 +104,8 @@ struct args_writer
     {
         for (std::size_t i = 0; i != inputs.size(); ++i)
         {
-            archive(
-                cereal::make_nvp(
-                    "tuple_element" + std::to_string(i), inputs[i]));
+            archive(cereal::make_nvp(
+                "tuple_element" + std::to_string(i), inputs[i]));
         }
     }
 };
@@ -135,13 +134,14 @@ build_pool_plain_args_seri_req(
     return os.str();
 }
 
-// Drives the real pool plain-args load path end to end for a main request whose
-// single argument is a function_request subrequest carrying default_retrier:
-// register the main request (which auto-registers the pool plain-args variant
-// resolver), build the worker's value-blob seri_req, resolve it through
-// resolve_serialized_local (which dispatches to the variant resolver -> load
-// _plain_args -> rebuild_pool_plain_arg's is_function_request_v branch), and
-// assert the resolved value equals the value that travelled in the job.
+// Drives the real pool plain-args load path end to end for a main request
+// whose single argument is a function_request subrequest carrying
+// default_retrier: register the main request (which auto-registers the pool
+// plain-args variant resolver), build the worker's value-blob seri_req,
+// resolve it through resolve_serialized_local (which dispatches to the variant
+// resolver -> load _plain_args -> rebuild_pool_plain_arg's
+// is_function_request_v branch), and assert the resolved value equals the
+// value that travelled in the job.
 template<typename V, typename MainFn, typename SubFn>
 void
 check_default_retrier_pool_plain_arg(
@@ -162,7 +162,8 @@ check_default_retrier_pool_plain_arg(
     non_caching_request_resolution_context ctx{*resources};
     seri_catalog cat{resources->get_seri_registry()};
 
-    auto sub_req{rq_function(sub_props_t{make_test_uuid(ext + "-sub")}, sub_fn)};
+    auto sub_req{
+        rq_function(sub_props_t{make_test_uuid(ext + "-sub")}, sub_fn)};
     static_assert(std::is_same_v<
                   typename decltype(sub_req)::retrier_type,
                   default_retrier>);
@@ -179,7 +180,8 @@ check_default_retrier_pool_plain_arg(
     std::string const seri_req{
         build_pool_plain_args_seri_req(provider, {to_input(value)})};
 
-    auto seri_resp{cppcoro::sync_wait(resolve_serialized_local(ctx, seri_req))};
+    auto seri_resp{
+        cppcoro::sync_wait(resolve_serialized_local(ctx, seri_req))};
     V const resp{deserialize_value<V>(seri_resp.value())};
     seri_resp.on_deserialized();
     REQUIRE(resp == value);
@@ -193,8 +195,7 @@ TEST_CASE(
     // The newly-enabled case: the registered Arg's retrier is default_retrier
     // (as for Thinknode-style requests). Exercised across the value types in
     // play plus a native scalar, through the real variant-resolver dispatch.
-    check_default_retrier_pool_plain_arg<int>(
-        "int", 42, echo_int, make_int);
+    check_default_retrier_pool_plain_arg<int>("int", 42, echo_int, make_int);
     check_default_retrier_pool_plain_arg<std::string>(
         "string", std::string{"hello"}, echo_string, make_string);
     check_default_retrier_pool_plain_arg<blob>(

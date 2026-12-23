@@ -3,16 +3,19 @@
 #include <algorithm>
 #include <chrono>
 #include <string>
+#include <utility>
 
 #include <fmt/format.h>
 
 #include <cradle/inner/pool/job_record.h>
 #include <cradle/inner/pool/job_spec.h>
 #include <cradle/inner/pool/job_spec_builder.h>
+#include <cradle/inner/pool/poll_cadence.h>
 #include <cradle/inner/pool/pool_intf.h>
 #include <cradle/inner/requests/generic.h>
 #include <cradle/inner/service/config.h>
 #include <cradle/inner/service/config_map_to_json.h>
+#include <cradle/inner/service/resources.h>
 #include <cradle/inner/storage/ac_intf.h>
 #include <cradle/inner/storage/cas_intf.h>
 #include <cradle/inner/storage/mutable_store_intf.h>
@@ -20,13 +23,6 @@
 namespace cradle {
 
 namespace {
-
-// Inner-side built-in poll cadence bounds, in milliseconds. The configurable
-// cadence lives in the plugins layer, which the inner branch must not depend
-// on, so these built-in defaults apply here; configurable cadence is future
-// work.
-constexpr int poll_initial_interval_ms{1};
-constexpr int poll_max_interval_ms{100};
 
 // Read the content associated with a digest that has been established to
 // exist; an absent digest is a genuine backend fault, not a miss.
@@ -56,11 +52,12 @@ make_pool_job_context(local_context_intf& ctx)
 }
 
 cppcoro::task<job_record>
-observe_until_terminal(local_context_intf& ctx, pool_intf& pool, job_id id)
+observe_until_terminal(
+    local_context_intf& ctx, pool_intf& pool, job_id id, poll_cadence cadence)
 {
     auto& store = pool.mutable_store();
     auto const key = job_record_key(id);
-    int interval_ms{poll_initial_interval_ms};
+    std::chrono::milliseconds interval{cadence.initial};
     for (;;)
     {
         auto opt_value = co_await store.get(key);
@@ -72,10 +69,24 @@ observe_until_terminal(local_context_intf& ctx, pool_intf& pool, job_id id)
                 co_return record;
             }
         }
-        co_await ctx.schedule_after(std::chrono::milliseconds(interval_ms));
-        interval_ms
-            = std::min((interval_ms + 1) * 3 / 2, poll_max_interval_ms);
+        co_await ctx.schedule_after(interval);
+        // The backoff step is the same as the step of the M2 loop.
+        interval = std::min(
+            std::chrono::milliseconds{(interval.count() + 1) * 3 / 2},
+            cadence.cap);
     }
+}
+
+cppcoro::task<job_record>
+observe_until_terminal(local_context_intf& ctx, pool_intf& pool, job_id id)
+{
+    // The cadence is read before the observe coroutine starts, thus an
+    // invalid value throws at the call.
+    return observe_until_terminal(
+        ctx,
+        pool,
+        std::move(id),
+        read_poll_cadence(ctx.get_resources().config()));
 }
 
 cppcoro::task<blob>
@@ -96,7 +107,9 @@ resolve_leaf_on_pool(
         co_return co_await get_required_content(pool.cas(), *opt_digest);
     }
     // No AC hit: build the job spec (classifying inputs into the pool's CAS),
-    // submit it, and observe its record until terminal.
+    // submit it, and observe its record until terminal. The cadence is read
+    // one time from the service config of the context resources.
+    auto const cadence = read_poll_cadence(ctx.get_resources().config());
     auto spec = co_await build_job_spec(
         pool.cas(),
         std::move(provider),
@@ -105,7 +118,7 @@ resolve_leaf_on_pool(
         std::move(serialized_inputs),
         input_size_boundary);
     auto id = co_await pool.submit(std::move(spec));
-    auto record = co_await observe_until_terminal(ctx, pool, id);
+    auto record = co_await observe_until_terminal(ctx, pool, id, cadence);
     switch (record.status)
     {
         case job_status::succeeded:

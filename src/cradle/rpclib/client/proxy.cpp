@@ -98,7 +98,7 @@ rpclib_client::rpclib_client(
     ephemeral_port_owner* port_owner,
     std::shared_ptr<spdlog::logger> logger)
     : pimpl_{std::make_unique<rpclib_client_impl>(
-          config, port_owner, std::move(logger))}
+        config, port_owner, std::move(logger))}
 {
 }
 

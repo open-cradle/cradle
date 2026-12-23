@@ -18,18 +18,19 @@ namespace {
 
 char const tag[] = "[unit][inner][requests][pool_plain_args]";
 
-// Exercises detail::rebuild_pool_plain_arg on the is_function_request_v branch:
-// the pool plain-args loader rebuilds a registered request-shaped Arg (Elem)
-// from an already-resolved plain value on the worker. Verifies both that the
-// reconstructed type equals the registered Arg type (the compile-time contract)
-// and that it resolves to the original value at runtime, for the given retrier
-// and value type.
+// Exercises detail::rebuild_pool_plain_arg on the is_function_request_v
+// branch: the pool plain-args loader rebuilds a registered request-shaped Arg
+// (Elem) from an already-resolved plain value on the worker. Verifies both
+// that the reconstructed type equals the registered Arg type (the compile-time
+// contract) and that it resolves to the original value at runtime, for the
+// given retrier and value type.
 template<typename Retrier, typename V>
 void
 check_rebuild_function_request_arg(V const& value)
 {
     // The registered Arg shape (Elem) that reaches the branch via
-    // normalize_arg passthrough: a coroutine function_request carrying Retrier.
+    // normalize_arg passthrough: a coroutine function_request carrying
+    // Retrier.
     using props_t = request_props<
         caching_level_type::none,
         request_function_t::coro,
@@ -42,8 +43,9 @@ check_rebuild_function_request_arg(V const& value)
     using Elem = decltype(arg);
     static_assert(std::is_same_v<typename Elem::retrier_type, Retrier>);
 
-    // Rebuild the Arg from a resolved plain value, as the worker does. ImplProps
-    // is unused on this branch; Elem::props_type is a convenient placeholder.
+    // Rebuild the Arg from a resolved plain value, as the worker does.
+    // ImplProps is unused on this branch; Elem::props_type is a convenient
+    // placeholder.
     auto rebuilt{
         detail::rebuild_pool_plain_arg<typename Elem::props_type, Elem>(
             V{value})};
@@ -66,8 +68,7 @@ TEST_CASE(
     check_rebuild_function_request_arg<default_retrier>(make_blob("world"));
 }
 
-TEST_CASE(
-    "pool plain-args rebuild of a no_retrier function_request arg", tag)
+TEST_CASE("pool plain-args rebuild of a no_retrier function_request arg", tag)
 {
     // The pre-existing case must keep working after the retrier fix.
     check_rebuild_function_request_arg<no_retrier>(std::string{"hi"});

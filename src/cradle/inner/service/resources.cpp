@@ -311,8 +311,7 @@ inner_resources::mutable_store()
     auto& impl{*impl_};
     if (!impl.default_mutable_store_)
     {
-        throw std::logic_error(
-            "inner_resources has no default mutable store");
+        throw std::logic_error("inner_resources has no default mutable store");
     }
     return *impl.default_mutable_store_;
 }
