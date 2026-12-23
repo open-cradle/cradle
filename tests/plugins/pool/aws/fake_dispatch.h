@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <exception>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -37,7 +38,9 @@ class inner_resources;
 // 5. Writes the terminal status through the fake job store, at the next
 //    version.
 // When the start delay and the run duration are zero, the job runs with no
-// clock wait.
+// clock wait. A test can arm a worker loss or a duplicate delivery for a
+// request key. Then the job writes a requeue and does the steps again at
+// the next attempt.
 //
 // The fake does not own its dependencies. The caller must keep them valid
 // until stop() returns or the fake is destroyed.
@@ -111,7 +114,36 @@ class fake_dispatch : public job_dispatch_intf
     std::vector<job_spec>
     accepted_specs() const;
 
+    // Arms count losses of the worker for the job of key. When a job of key
+    // wrote running and its run duration is over, one armed loss stops the
+    // worker before the provider runs. Then the fake job store writes the
+    // interruption (see fake_job_store::write_interruption): a requeue, or
+    // failed at the attempt bound. After a requeue, the job waits for the
+    // start delay again, and then the run continues at the next attempt.
+    void
+    inject_worker_loss(request_key const& key, std::size_t count = 1);
+
+    // Arms one duplicate delivery of the dispatch message of the job of
+    // key. When the provider of a job of key ran with success, the fake
+    // does not write the terminal status. The second copy of the message
+    // makes the fake job store write the interruption, as a lost worker
+    // does. After a requeue, the job waits for the start delay again, and
+    // writes running. Then it reads the result from the action cache with
+    // no second provider run, and writes succeeded.
+    void
+    inject_duplicate_delivery(request_key const& key);
+
+    // Returns the number of provider runs of the M2 worker.
+    std::size_t
+    provider_runs() const;
+
  private:
+    // Takes one armed fault of key from faults, and returns true. Returns
+    // false when faults has no armed fault of key.
+    bool
+    take_armed(
+        std::map<request_key, std::size_t>& faults, request_key const& key);
+
     // The body of one job thread.
     void
     run_job(
@@ -135,6 +167,8 @@ class fake_dispatch : public job_dispatch_intf
     std::exception_ptr dispatch_error_;
     std::vector<job_spec> accepted_specs_;
     std::vector<std::thread> threads_;
+    std::map<request_key, std::size_t> armed_losses_;
+    std::map<request_key, std::size_t> armed_duplicates_;
     std::size_t running_threads_{0};
     bool stopped_{false};
 
@@ -142,6 +176,7 @@ class fake_dispatch : public job_dispatch_intf
     std::atomic<std::size_t> dispatch_calls_{0};
     std::atomic<std::size_t> started_jobs_{0};
     std::atomic<std::size_t> finished_jobs_{0};
+    std::atomic<std::size_t> provider_runs_{0};
 };
 
 } // namespace cradle

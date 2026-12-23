@@ -55,11 +55,25 @@ is_final_for_client(mirror_entry const& entry)
 }
 
 // Returns the plain record that this client sees for entry. For a detached
-// entry with a non-terminal status, the status is cancelled.
+// entry with a non-terminal status, the status is cancelled. For a failed
+// status at the attempt bound with no error text, the error text states
+// the reason. Thus the caller always gets the reason.
 job_record
 client_record(mirror_entry const& entry)
 {
     auto const& held{entry.applied.record};
+    if (held.status == job_status::failed && held.error.empty()
+        && entry.applied.failure_kind
+               == job_failure_kind::attempt_bound_reached)
+    {
+        job_record failed{held};
+        failed.error = fmt::format(
+            "job {} failed: the attempt bound was reached after {} "
+            "attempts",
+            held.id,
+            entry.applied.attempt);
+        return failed;
+    }
     if (!entry.detached || is_terminal(held.status))
     {
         return held;

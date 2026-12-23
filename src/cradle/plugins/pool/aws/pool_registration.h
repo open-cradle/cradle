@@ -80,8 +80,9 @@ struct aws_pool_factories
 //    Resolve the store for the persisted state of the mirror on resources:
 //    the store that aws/mirror_store names, or else the default mutable
 //    store. This step calls no factory.
-// 2. Make the remote CAS and the remote action cache, and register them on
-//    resources.
+// 2. Make the remote CAS and the remote action cache. Put the remote action
+//    cache in a cas_checked_ac on the CAS. Register the CAS and the checked
+//    action cache on resources.
 // 3. Make the authoritative job store, the status channel, and the
 //    dispatch.
 // 4. Make the clock, the tracked_job_store on the resolved store, the

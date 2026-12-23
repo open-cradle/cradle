@@ -25,6 +25,7 @@
 #include <cradle/plugins/pool/aws/aws_credentials.h>
 #include <cradle/plugins/pool/aws/aws_pool.h>
 #include <cradle/plugins/pool/aws/aws_pool_config_keys.h>
+#include <cradle/plugins/pool/aws/cas_checked_ac.h>
 #include <cradle/plugins/pool/aws/client_identity.h>
 #include <cradle/plugins/pool/aws/clock_intf.h>
 #include <cradle/plugins/pool/aws/local_status_mirror.h>
@@ -475,17 +476,22 @@ register_aws_pool_from_config(
         resolve_mirror_store(resources, values.mirror_store)};
 
     // Step 2: the remote CAS and the remote action cache. The resources own
-    // them. The pool refers to them.
+    // them. The pool refers to them. A cas_checked_ac contains the remote
+    // action cache, thus an association with no CAS content is a miss. The
+    // resources, the pool, and the status sync component all use this
+    // checked action cache.
     auto cas_owner{require_component(
         factories.make_cas(
             make_storage_config(values, name + "/cas", values.cas_resource)),
         "CAS")};
     auto& cas{*cas_owner};
     resources.set_cas_store(std::move(cas_owner));
-    auto ac_owner{require_component(
-        factories.make_ac(
-            make_storage_config(values, name + "/ac", values.ac_resource)),
-        "action cache")};
+    auto ac_owner{std::make_unique<cas_checked_ac>(
+        require_component(
+            factories.make_ac(
+                make_storage_config(values, name + "/ac", values.ac_resource)),
+            "action cache"),
+        cas)};
     auto& ac{*ac_owner};
     resources.set_ac_store(std::move(ac_owner));
 

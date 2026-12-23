@@ -23,6 +23,7 @@
 #include <cradle/inner/storage/memory_mutable_store.h>
 #include <cradle/inner/storage/mutable_store_intf.h>
 #include <cradle/plugins/pool/aws/aws_pool_config_keys.h>
+#include <cradle/plugins/pool/aws/cas_checked_ac.h>
 #include <cradle/plugins/pool/aws/local_status_mirror.h>
 #include <cradle/plugins/pool/aws/status_sync.h>
 #include <cradle/plugins/pool/aws/tracked_job_store.h>
@@ -230,12 +231,17 @@ TEST_CASE("aws pool registration builds the pool on the factories", tag)
         == "fake-status-" + options.client_id);
 
     // The pool is the default pool, refers to the made stores, gives the
-    // local status mirror from mutable_store(), and realizes the view.
+    // local status mirror from mutable_store(), and realizes the view. The
+    // action cache of the pool is a cas_checked_ac that contains the made
+    // action cache. The resources hold the same checked action cache.
     pool_intf& pool{resources.pool()};
     REQUIRE(&resources.pool(options.pool_name) == &pool);
     REQUIRE(pool.name() == options.pool_name);
     REQUIRE(&pool.cas() == factories.cas);
-    REQUIRE(&pool.ac() == factories.ac);
+    auto* const checked_ac{dynamic_cast<cas_checked_ac*>(&pool.ac())};
+    REQUIRE(checked_ac != nullptr);
+    REQUIRE(&checked_ac->inner() == factories.ac);
+    REQUIRE(&resources.ac_store(options.pool_name + "/ac") == &pool.ac());
     REQUIRE(
         dynamic_cast<local_status_mirror*>(&pool.mutable_store()) != nullptr);
     REQUIRE(dynamic_cast<pool_job_status_view_intf*>(&pool) != nullptr);

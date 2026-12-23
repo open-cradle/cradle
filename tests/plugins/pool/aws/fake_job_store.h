@@ -148,6 +148,39 @@ class fake_job_store : public authoritative_job_store_intf
     cppcoro::task<bool>
     write_status(versioned_job_record next);
 
+    // The attempt bound of the store when a test does not set one.
+    static constexpr std::uint32_t default_attempt_bound{3};
+
+    // Test control: writes the result of an interruption of job id, as the
+    // AWS side does. The held record must not be terminal.
+    // - When the held attempt is below the attempt bound, the store writes
+    //   a requeue: queued, the next attempt, the next version, and the
+    //   wait reason "retry".
+    // - Else, the store writes failed at the next version, with the same
+    //   attempt, failure_kind attempt_bound_reached, and the error text of
+    //   set_bound_error_text().
+    // Returns the record that the store wrote. Returns std::nullopt when
+    // the store holds no live record of id, or when it refused the write.
+    // A fault does not apply to this member.
+    cppcoro::task<std::optional<versioned_job_record>>
+    write_interruption(job_id id);
+
+    // Test control: sets the attempt bound of write_interruption(). The
+    // value must be 1 or more.
+    void
+    set_attempt_bound(std::uint32_t bound);
+
+    // Test control: returns the attempt bound of write_interruption().
+    std::uint32_t
+    attempt_bound() const;
+
+    // Test control: sets the error text of a failed record at the attempt
+    // bound. When text is std::nullopt, the store writes a text that
+    // states the job id, the reason, and the attempt. An empty text is
+    // permitted. Then the record has no error text.
+    void
+    set_bound_error_text(std::optional<std::string> text);
+
     // Test control: removes the record of id, as the expiry of a record on
     // the AWS side does. The in-flight entry and the tracker entries stay.
     // No message goes to a channel. Returns false when the store holds no
@@ -324,6 +357,8 @@ class fake_job_store : public authoritative_job_store_intf
     std::map<job_store_method, method_fault> method_faults_;
     std::size_t refusals_left_{0};
     std::optional<detach_hook> detach_hook_;
+    std::uint32_t attempt_bound_{default_attempt_bound};
+    std::optional<std::string> bound_error_text_;
 
     std::atomic<std::size_t> create_run_calls_{0};
     std::atomic<std::size_t> register_tracker_calls_{0};

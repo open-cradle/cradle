@@ -403,6 +403,63 @@ fake_job_store::write_status(versioned_job_record next)
     co_return true;
 }
 
+cppcoro::task<std::optional<versioned_job_record>>
+fake_job_store::write_interruption(job_id id)
+{
+    std::scoped_lock lock{mutex_};
+    auto const it{records_.find(id)};
+    if (it == records_.end() || is_terminal(it->second.record.status))
+    {
+        co_return std::nullopt;
+    }
+    auto const& held{it->second};
+    versioned_job_record next{held};
+    next.version = held.version + 1;
+    next.failure_kind.reset();
+    next.wait_reason.reset();
+    if (held.attempt < attempt_bound_)
+    {
+        next.record.status = job_status::queued;
+        next.attempt = held.attempt + 1;
+        next.wait_reason = "retry";
+    }
+    else
+    {
+        next.record.status = job_status::failed;
+        next.failure_kind = job_failure_kind::attempt_bound_reached;
+        next.record.error = bound_error_text_.value_or(fmt::format(
+            "job {} failed: the worker was lost on attempt {}, and the "
+            "attempt bound is {}",
+            id,
+            held.attempt,
+            attempt_bound_));
+    }
+    it->second = next;
+    fan_out_locked(next);
+    co_return next;
+}
+
+void
+fake_job_store::set_attempt_bound(std::uint32_t bound)
+{
+    std::scoped_lock lock{mutex_};
+    attempt_bound_ = bound;
+}
+
+std::uint32_t
+fake_job_store::attempt_bound() const
+{
+    std::scoped_lock lock{mutex_};
+    return attempt_bound_;
+}
+
+void
+fake_job_store::set_bound_error_text(std::optional<std::string> text)
+{
+    std::scoped_lock lock{mutex_};
+    bound_error_text_ = std::move(text);
+}
+
 bool
 fake_job_store::expire_record(job_id const& id)
 {
