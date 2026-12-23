@@ -53,6 +53,19 @@ make_initial_record(
     return initial;
 }
 
+// Logs that the last cancel of a job cancelled the run. This function is
+// not a coroutine. It keeps the temporary logger pointer out of the switch
+// in aws_pool::cancel. Clang 15 has a code-generation bug: in a coroutine,
+// it can destroy a temporary of one switch case when a different case runs.
+// That destructor then writes to memory that it does not own.
+void
+log_last_cancel(std::string const& pool, job_id const& id)
+{
+    ensure_logger("aws_pool")
+        ->info(
+            "pool {}: the last cancel of job {} cancelled the run", pool, id);
+}
+
 } // namespace
 
 aws_pool::aws_pool(
@@ -396,11 +409,7 @@ aws_pool::cancel(job_id id)
     switch (outcome)
     {
         case detach_outcome::last_run_cancelled:
-            ensure_logger("aws_pool")
-                ->info(
-                    "pool {}: the last cancel of job {} cancelled the run",
-                    name_,
-                    id);
+            log_last_cancel(name_, id);
             break;
         case detach_outcome::not_tracked:
             // A different call removed the tracker entry first, or this
